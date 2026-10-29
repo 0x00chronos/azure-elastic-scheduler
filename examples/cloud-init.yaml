@@ -1,0 +1,13 @@
+#cloud-config
+# 示例仅写入标记；不下载软件、不格式化数据盘、不放入凭据。
+# 业务 worker 的注册和健康检查应独立实现。
+write_files:
+  - path: /etc/azure-elastic-scheduler/worker.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      # Replace with your application's non-secret worker settings.
+      WORKER_POOL=development
+runcmd:
+  - [mkdir, -p, /var/lib/azure-elastic-scheduler]
+  - [sh, -c, 'date -u +%FT%TZ > /var/lib/azure-elastic-scheduler/bootstrap-ready']

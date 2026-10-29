@@ -1,0 +1,188 @@
+# 设计：面向弹性计算的 Azure VM 生命周期 Provider
+
+## 1. 目标与交付边界
+
+目标是把 Azure VM 的生命周期操作封装为清晰、可测试、可供上层调度器调用的 Go 接口，并用 YAML 与 CLI 提供可直接操作的入口。
+
+首版处理 **“按给定规格创建哪个 VM，以及启动、停止、查询它”**，不处理 **“何时扩容、调度多少任务、把任务分配给哪个 worker”**。名称中的 Scheduler 描述项目方向，不意味着已经具备分布式调度能力。
+
+### 已纳入
+
+- 显式认证选择：SP secret、Azure CLI、托管标识。
+- 目标云、订阅、资源组、区域与 VM 定义。
+- 已有子网上的私有 NIC 与 generalized Linux 自定义镜像。
+- OS / 空数据磁盘容量和 SKU；cloud-init 或 shebang 初始化文件。
+- 离线校验/计划、Azure 长操作等待、状态查询和安全失败处理。
+- 可复用生命周期 Provider；CLI 是其中一个调用方。
+
+### 未纳入
+
+- 任务队列、调度策略、自动扩缩容、定时调度、并发租约、worker 注册服务。
+- VMSS、Spot、可用区策略、Windows、specialized 镜像、Marketplace 购买计划。
+- 资源组/VNet/子网/NSG/Public IP 创建，身份/角色分配，自动网络配置。
+- 修改现有 VM 配置、自动重建、磁盘格式化/挂载、删除/垃圾回收。
+- 业务就绪判断、任务排空、日志采集服务、价格预测。
+
+这些能力需要各自的权限、状态模型与失败策略，不应仅为了让 demo “跑起来”而隐式加入。
+
+## 2. 分层
+
+```text
+CLI / 未来调度控制循环
+         │
+         ├── YAML 配置与按操作校验       pkg/config
+         ├── 明确的凭据选择             internal/auth
+         │
+         └── 生命周期服务接口           pkg/azurevm
+                    │
+                    ├── VM / Image / Gallery API   armcompute
+                    └── NIC API                    armnetwork
+                              │
+                         Azure Resource Manager
+```
+
+Azure Identity 使用官方 `azidentity`；ARM 调用使用官方 `armcompute` 与 `armnetwork`。`pkg/azurevm.Provider` 暴露 `Create`、`Start`、`Stop`、`Status`；`Service` 是 SDK 实现，通过 `azurevm.New(subscription, credential, options)` 构造。服务接收上下文，调用者可设置期限和取消。没有 `DefaultAzureCredential` 链，避免在配置错误时意外使用另一身份操作另一订阅。
+
+配置读取与 ARM 调用分离。上层调度器可以复用配置/服务，不必 fork CLI 或执行 shell 命令解析人类日志。未来可将配置生成、任务状态机与 per-VM 协调放在 Provider 外层。
+
+## 3. YAML 与校验契约
+
+`version: 1` 是配置 schema 版本。YAML 严格解码：拒绝未知字段、重复键与多个文档，避免字段拼写错误悄悄变成默认值。配置大小也受限制。没有任意模板表达式、shell 执行或 `${ENV}` 通用插值。
+
+### 分操作校验
+
+| 命令 | 本地创建字段/文件 | 凭据 secret 值 | Azure 调用 | 变更 |
+| --- | --- | --- | --- | --- |
+| `validate` | 校验并读取 | 不读取 | 无 | 无 |
+| `plan` | 校验并读取 | 不读取 | 无 | 无 |
+| `create --yes` | 校验并读取 | 仅选 SP 时读取 | 预检 + 创建 + 轮询 | 有 |
+| `status` | 不要求、不读取 | 仅选 SP 时读取 | 查询 | 无 |
+| `start --yes` | 不要求、不读取 | 仅选 SP 时读取 | 启动 + 轮询 | 有 |
+| `stop --yes` | 不要求、不读取 | 仅选 SP 时读取 | deallocate + 轮询 | 有 |
+| `stop --poweroff --yes` | 不要求、不读取 | 仅选 SP 时读取 | poweroff + 轮询 | 有 |
+
+因此运维系统可以只保留订阅/资源组/VM 名称与认证配置，仍能启停已有 VM；部署目录被移动或初始化脚本被清理不会阻止停机。`--yes` 是 CLI 的确认门；直接使用 Go Provider 的调用者必须自行实现授权、预算与确认策略。
+
+### 磁盘
+
+OS 与数据盘分别指定 `size_gib`、`sku`。数据盘 LUN 必须唯一，范围 0–63；容量必须大于零。首版支持 HDD、Standard SSD、Premium SSD 的 LRS SKU，不猜测 Ultra/Premium v2 的 IOPS、吞吐和机型条件。
+
+所有新建 OS / 数据盘均使用 `DeleteOption=Detach`，优先保留数据。**保留磁盘不是零成本，也不是备份**；后续清理和备份由操作者另行管理。数据盘为空盘，本项目不会自动格式化、分区或挂载。
+
+### 镜像
+
+只接受 Managed Image 完整资源 ID 或 Compute Gallery 的具体 `x.y.z` 版本 ID。明确版本使同一配置不因 `latest` 漂移而创建不同内容；但不可将它理解为硬件/区域可用性的保证。
+
+`create` 预检镜像元数据：操作系统必须为 Linux，状态必须为 generalized，指定 OS 磁盘容量必须不小于镜像要求。首版拒绝自带数据盘的镜像，以免 SDK/Azure 继承了未在 YAML 表达的磁盘与生命周期行为。图库要读取镜像定义和版本；权限须覆盖它们所在的资源组/资源。
+
+### 初始化文件
+
+文件按 YAML 所在目录解析，读取的是原始内容，最多 **65535 bytes**，再 Base64 编码一次。仅接受 `#cloud-config` 或 shebang 脚本。计划输出不包括脚本正文、公钥正文或 secret。
+
+这是 Azure `customData`，不是脚本远程执行服务。镜像内的 provisioning agent 必须能消费它；第一次启动执行行为受镜像与 cloud-init 版本控制。脚本应幂等且不能存储长效凭据。需要运行时 secret 时应使用单独受控的身份/secret 获取机制；首版不自动为 worker 配置该机制。
+
+## 4. 认证与云端点
+
+| `auth.type` | 实现 | 适用环境 |
+| --- | --- | --- |
+| `service_principal` | `ClientSecretCredential` | 有受控 secret 注入的 CI 或非 Azure 宿主 |
+| `azure_cli` | `AzureCLICredential` | 已经 `az login` 的开发/运维工作站 |
+| `managed_identity` | `ManagedIdentityCredential` | 支持且已配置托管标识的 Azure 宿主 |
+
+- SP 只从指定环境变量读 secret；`tenant_id`、`client_id` 与 secret 变量名称是配置值，不将 secret 放入 YAML。
+- CLI 按 YAML 订阅选择凭据上下文，可额外限定 tenant。CLI 云上下文应与 `azure.cloud` 对齐。
+- MI 无 `client_id` 时为系统分配身份，有值时显式选择用户分配身份；不回退到系统身份或 CLI。
+- `azure.cloud: public|china` 控制 Azure SDK 云配置；未知云值被拒绝，不接受任意用户定义 ARM endpoint。
+- 此处身份属于 **Provider 宿主**。它不会自动赋给新建 VM。
+
+角色授权原则：把 Provider 的访问范围限制为目标 VM 资源组、需要接入的子网和需要读取的镜像；不要为方便授予全订阅 Owner。真实权限可能受 Azure Policy、Deny Assignment 和资源锁进一步限制，这些失败不得被当作“资源不存在”。
+
+## 5. 创建流程
+
+```text
+校验 --yes
+    → 校验 YAML + 读取 SSH 公钥/初始化文件
+    → 建立指定身份与云客户端
+    → GET 目标 VM：存在则拒绝；只有明确 404 代表可创建
+    → 读取镜像定义/版本并进行支持范围预检
+    → 生成唯一 operation ID 与 NIC 名称，添加归属标签
+    → 检查新 NIC 名称未占用
+    → 创建私有 NIC，等待 ARM 长操作
+    → 条件创建 VM（If-None-Match: *），等待 ARM 长操作
+    → 输出资源标识与管理面结果
+```
+
+有意不复用同名 NIC，不“接管”现有 VM，也不把 `PUT CreateOrUpdate` 当成允许更新现有资源的接口。创建不挂接公网 IP；已有 NSG/网络策略维持原样。
+
+本地存在性检查只是预检，不能消除与其他控制器的竞争。VM 条件创建使用 `If-None-Match: *` 防止读检查之后目标被其他操作者创建。NIC 用高熵唯一后缀隔离每次尝试；不要用固定共享 NIC 名称来代替。
+
+生成的 operation ID、VM/NIC 上的归属标签及包含 operation ID 的磁盘名称用于核对本次资源。VM 标签不会被假定自动传给磁盘；清理磁盘还须核对实际挂接关系与数据保留要求。这些标识不是跨进程锁或持久化事务日志。调度器仍须为目标 VM 串行化变更，并保存任务 ID 到 VM/operation ID 的映射。
+
+## 6. 长操作、超时与部分失败
+
+Azure 创建/启停通常是长运行操作。程序发起操作后等待 poller，受传入 `context` 与 CLI `--timeout` 约束。
+
+关键原则：**客户端超时、断网或取消，不保证 Azure 服务端操作已停止。** 不据此自动删除资源或重新创建。
+
+| 失败窗口 | 可能现状 | 建议恢复步骤 |
+| --- | --- | --- |
+| 认证/配置预检失败 | 未发起资源变更 | 修正身份/配置/权限后重新校验 |
+| NIC 创建失败或等待超时 | NIC 不存在、创建中或已成功 | 核对输出标识与 Azure Activity Log，查询精确 NIC ID |
+| NIC 成功，VM 创建失败 | 残留 NIC，可能还有部分 VM/磁盘 | 先查询目标 VM，再查 NIC 附着关系及本次归属标签 |
+| VM 等待超时 | VM 可能随后成功 | 使用 `status` 与 Azure Activity Log 判断最终结果，避免盲重试 |
+| 管理面成功、cloud-init 失败 | VM 正常计费但 worker 不可用 | 查 guest 日志，保持未就绪状态；修复需另行受控流程 |
+| start/deallocate 等待超时 | 动作可能仍在执行 | 查询 instance view，避免立即发起相反动作 |
+
+`CreateResult` 在部分失败时仍返回 `operation_id`、`vm_id`、`nic_id`、`stage` 和恢复提示；这些 ID 是**可能存在的目标**，不是创建成功证明。调用者应保留 JSON 结果和时间戳，失败时同时检查非零退出码/错误。
+
+首版**不自动回滚、不提供 delete**。自动清理需要明确“谁拥有资源”、可靠持久化记录和对已附着磁盘的保护；这些不是一次失败后按名称猜测就能安全完成的。操作者只有在核对资源身份、标签、连接关系与数据保留要求后，才能单独删除确定属于自己的残留资源。
+
+重试 `create` 遇到已存在 VM 会停止，而不是继续变更它；因此它是“仅新建”而不是 reconciliation/upsert。SDK 的传输级重试也不等于完整工作流的幂等事务。
+
+## 7. 状态语义与调度接入
+
+Azure provisioning state、power state 与业务就绪状态是三个独立维度：
+
+```text
+ARM Succeeded ≠ PowerState/running ≠ cloud-init 完成 ≠ worker 可接任务
+```
+
+首版能查询前两者，不推断后两者。真实弹性调度控制循环应自行实现：
+
+1. 从任务队列/容量目标产生 desired capacity。
+2. 获取 VM 级租约或串行化锁，明确资源预算与最大并发。
+3. 调用 Provider create/start。
+4. 等待 worker 注册、初始化与健康检查；超时进入可诊断故障态。
+5. 只有 Ready worker 才接受任务。
+6. 缩容时先停止派单、drain、确认任务安全，再调用默认 deallocate。
+7. 持久化 desired/observed state，重启后从 Azure 观察恢复，而不是重新创建一切。
+
+这些是上层接入设计约束，**不是当前已交付功能**。优先实现可恢复的状态机和资源所有权，再考虑 Spot、预测扩容和自动删除。
+
+## 8. 安全默认值
+
+- CLI 所有变更操作要求 `--yes`，避免把查看配置误当执行。
+- `stop` 默认释放分配；`--poweroff` 显式表示愿意保留分配。
+- 禁用密码登录，仅发送 SSH 公钥。
+- 不新建公网 IP、不开安全组、不自动增加网络暴露。
+- 不在计划、状态或常规日志中打印凭据或 custom data 正文。
+- 不接收任意 endpoint、任意命令模板或隐式 credential fallback。
+- 预检权限错误、网络错误与 404 分开处理；不能因为读不到资源就覆盖创建。
+- 对原有资源不接管，对失败资源不自动删除；以安全和数据保留优先。
+
+## 9. 测试与落地验证
+
+本地应覆盖严格 YAML、操作级验证、身份选择、路径解析、数据大小/编码边界、磁盘 LUN、请求构造、已有资源防覆盖、无公网 IP、Detach、默认 deallocate 和模拟 ARM 轮询/错误。
+
+`make check` 执行格式、静态检查、race 单元测试与构建。CI 不包含 Azure 登录、真实 secret 或部署权限。**模拟测试通过不是 live integration 已通过。**
+
+首次云上试运行应在有预算与配额限制的测试订阅进行：
+
+- 三种认证分别验证，至少覆盖实际生产计划使用的身份；检查无 fallback。
+- Public / China 分别验证目标云配置，不把一个云的结果推导到另一个。
+- 从实际 generalized 镜像创建私有 worker，检查磁盘、NIC、标签及 SSH。
+- 分别验证 cloud-init 成功/失败，确认 ARM 成功没有被误当业务 Ready。
+- 验证同名 VM 拒绝、权限不足、配额不足、取消/超时后的恢复。
+- 验证 deallocate 与 poweroff 的状态差异，并核对账单与残留资源。
+
+该清单是部署方后续验收步骤，本次工程构建不执行真实云端操作。

@@ -1,0 +1,11 @@
+# status/start/stop 的精简配置，不需要镜像、磁盘、SSH 或初始化文件。
+# 编辑真实订阅、资源组和 VM 名称后再使用。
+version: 1
+azure:
+  subscription_id: "11111111-1111-1111-1111-111111111111"
+  resource_group: "rg-elastic-workers"
+  cloud: public
+auth:
+  type: azure_cli
+vm:
+  name: "worker-dev-001"
