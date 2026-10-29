@@ -80,6 +80,12 @@ func vmID(c config.Config) string {
 }
 
 func (s *Service) Create(ctx context.Context, c config.Config, material config.Material) (CreateResult, error) {
+	if c.Pool != nil {
+		return CreateResult{}, errors.New("pool config requires CreatePool, not single-VM Create")
+	}
+	return s.createVM(ctx, c, material)
+}
+func (s *Service) createVM(ctx context.Context, c config.Config, material config.Material) (CreateResult, error) {
 	result := CreateResult{VMID: vmID(c), Stage: "preflight", InitStatus: "not_verified"}
 	if err := s.target(c); err != nil {
 		return result, err
@@ -147,6 +153,9 @@ func (s *Service) Create(ctx context.Context, c config.Config, material config.M
 }
 
 func (s *Service) Start(ctx context.Context, c config.Config) error {
+	if c.Pool != nil {
+		return errors.New("start is single-VM only; use a target config without pool and an exact VM name")
+	}
 	if err := s.target(c); err != nil {
 		return err
 	}
@@ -161,6 +170,9 @@ func (s *Service) Start(ctx context.Context, c config.Config) error {
 // Stop deallocates by default. powerOff=true deliberately keeps the allocation
 // and may continue compute billing.
 func (s *Service) Stop(ctx context.Context, c config.Config, powerOff bool) error {
+	if c.Pool != nil {
+		return errors.New("stop is single-VM only; use a target config without pool and an exact VM name")
+	}
 	if err := s.target(c); err != nil {
 		return err
 	}
@@ -180,6 +192,9 @@ func (s *Service) Stop(ctx context.Context, c config.Config, powerOff bool) erro
 	return safeError("wait for VM deallocation", err)
 }
 func (s *Service) Status(ctx context.Context, c config.Config) (Status, error) {
+	if c.Pool != nil {
+		return Status{}, errors.New("pool config requires PoolStatus, not single-VM Status")
+	}
 	result := Status{VMID: vmID(c), PowerState: "unknown", ProvisioningState: "unknown", InitStatus: "not_verified"}
 	if err := s.target(c); err != nil {
 		return result, err

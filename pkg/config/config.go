@@ -20,6 +20,7 @@ const MaxCustomDataBytes = 65535
 
 type Config struct {
 	Version int               `yaml:"version"`
+	Pool    *Pool             `yaml:"pool,omitempty"`
 	Azure   Azure             `yaml:"azure"`
 	Auth    Auth              `yaml:"auth"`
 	VM      VM                `yaml:"vm"`
@@ -27,6 +28,43 @@ type Config struct {
 	Tags    map[string]string `yaml:"tags,omitempty"`
 	baseDir string
 }
+
+// Pool is opt-in. A nil pool preserves legacy single-VM behavior.
+type Pool struct {
+	Name  string `yaml:"name,omitempty"`
+	Count *int   `yaml:"count,omitempty"`
+}
+
+const MaxPoolCount = 100
+
+var poolName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,51}[a-z0-9]$|^[a-z]$`)
+
+func (c Config) PoolName() string {
+	if c.Pool != nil && c.Pool.Name != "" {
+		return c.Pool.Name
+	}
+	return c.VM.Name
+}
+func (c Config) PoolCount() int {
+	if c.Pool != nil && c.Pool.Count != nil {
+		return *c.Pool.Count
+	}
+	return 1
+}
+func (c Config) ValidatePool() error {
+	if c.Pool == nil {
+		return errors.New("pool configuration is required")
+	}
+	if !poolName.MatchString(c.PoolName()) {
+		return errors.New("pool.name must be 1-53 lowercase letters/digits/hyphens, start with a letter and end with a letter/digit")
+	}
+	if c.PoolCount() < 1 || c.PoolCount() > MaxPoolCount {
+		return fmt.Errorf("pool.count must be 1-%d", MaxPoolCount)
+	}
+	return nil
+}
+func (c Config) SlotName(slot int) string { return fmt.Sprintf("%s-%03d", c.PoolName(), slot) }
+
 type Azure struct {
 	SubscriptionID string `yaml:"subscription_id"`
 	ResourceGroup  string `yaml:"resource_group"`
@@ -84,6 +122,15 @@ func Load(path string) (Config, error) {
 	}
 	if len(data) > 1024*1024 {
 		return c, errors.New("config exceeds 1 MiB")
+	}
+	// yaml.v3 otherwise permits lossy float-to-int coercion (for example 1.5 -> 1).
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return c, errors.New("decode config: invalid YAML (values suppressed)")
+	}
+	budget := 10000
+	if err := validateNumericNodes(&document, "", 0, &budget); err != nil {
+		return c, err
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -197,8 +244,15 @@ func (c Config) ValidateCreate() error {
 			return errors.New("tag keys must be 1-128 bytes and values at most 256 bytes")
 		}
 	}
-	if len(c.Tags) > 47 {
-		return errors.New("at most 47 user tags are supported")
+	maxTags := 47
+	if c.Pool != nil {
+		if err := c.ValidatePool(); err != nil {
+			return err
+		}
+		maxTags = 45
+	}
+	if len(c.Tags) > maxTags {
+		return fmt.Errorf("at most %d user tags are supported in this mode", maxTags)
 	}
 	return nil
 }
@@ -309,4 +363,60 @@ func reservedAdmin(name string) bool {
 		return true
 	}
 	return false
+}
+
+// Validate integer schema fields before yaml.v3 can truncate floats to int.
+// Follow aliases/merge mappings with a depth bound without losing schema paths.
+func validateNumericNodes(node *yaml.Node, path string, depth int, budget *int) error {
+	*budget = *budget - 1
+	if *budget < 0 {
+		return errors.New("YAML validation work limit exceeded (alias expansion or excessive nodes)")
+	}
+	if depth > 100 {
+		return errors.New("YAML nesting exceeds validation limit")
+	}
+	if node.Kind == yaml.DocumentNode {
+		for _, child := range node.Content {
+			if err := validateNumericNodes(child, path, depth+1, budget); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if node.Kind == yaml.AliasNode {
+		return validateNumericNodes(node.Alias, path, depth+1, budget)
+	}
+	switch path {
+	case "version", "pool.count", "vm.os_disk.size_gib", "vm.data_disks[].size_gib", "vm.data_disks[].lun":
+		if node.Tag != "!!int" {
+			return fmt.Errorf("%s must be an integer, not a float/string/null", path)
+		}
+	}
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i].Value
+			next := key
+			if path != "" {
+				next = path + "." + key
+			}
+			if key == "<<" {
+				next = path
+			}
+			if err := validateNumericNodes(node.Content[i+1], next, depth+1, budget); err != nil {
+				return err
+			}
+		}
+	}
+	if node.Kind == yaml.SequenceNode {
+		next := path
+		if path == "vm.data_disks" {
+			next += "[]"
+		}
+		for _, child := range node.Content {
+			if err := validateNumericNodes(child, next, depth+1, budget); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

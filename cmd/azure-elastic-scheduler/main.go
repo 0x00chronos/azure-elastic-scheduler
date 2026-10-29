@@ -21,6 +21,8 @@ import (
 
 const usage = `Azure elastic compute lifecycle provider (v1, not an autoscaling controller)
 Usage: azure-elastic-scheduler <validate|plan|create|start|stop|status> --config FILE [options]
+  --count N      plan/create: desired pool slots (1-100), overrides YAML pool.count
+  --pool NAME    plan/create/status: pool identity (otherwise YAML, or vm.name)
   --yes          Required for create/start/stop; accepts Azure resource/cost changes
   --poweroff     stop only: power off without deallocation (compute charges may continue)
   --timeout      Azure operation deadline, default 30m
@@ -52,11 +54,34 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	yes := fs.Bool("yes", false, "confirm mutation")
 	poweroff := fs.Bool("poweroff", false, "power off without deallocation (stop only)")
 	timeout := fs.Duration("timeout", 30*time.Minute, "Azure operation timeout")
+	count := fs.Int("count", 0, "desired pool slots, plan/create only")
+	poolName := fs.String("pool", "", "pool identity, plan/create/status only")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
+	}
+	countSet, poolSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "count" {
+			countSet = true
+		}
+		if f.Name == "pool" {
+			poolSet = true
+		}
+	})
+	if countSet && command != "plan" && command != "create" {
+		return errors.New("--count is only valid for plan/create; status inventories the entire pool")
+	}
+	if countSet && (*count < 1 || *count > config.MaxPoolCount) {
+		return fmt.Errorf("--count must be 1-%d", config.MaxPoolCount)
+	}
+	if poolSet && (command != "plan" && command != "create" && command != "status") {
+		return errors.New("--pool is only valid for plan/create/status; start/stop remain single-VM operations")
+	}
+	if poolSet && *poolName == "" {
+		return errors.New("--pool must not be empty")
 	}
 	if fs.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
@@ -77,6 +102,26 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	c, err := config.Load(*file)
 	if err != nil {
 		return err
+	}
+	if countSet || poolSet {
+		if c.Pool == nil {
+			c.Pool = &config.Pool{}
+		}
+		if countSet {
+			value := *count
+			c.Pool.Count = &value
+		}
+		if poolSet {
+			c.Pool.Name = *poolName
+		}
+	}
+	if c.Pool != nil {
+		if command == "start" || command == "stop" {
+			return errors.New("start/stop are single-VM only; use a config without pool and set vm.name to the exact slot name")
+		}
+		if err := c.ValidatePool(); err != nil {
+			return err
+		}
 	}
 	if err := c.ValidateTarget(); err != nil {
 		return err
@@ -109,6 +154,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	defer cancel()
 	switch command {
 	case "create":
+		if c.Pool != nil {
+			result, createErr := service.CreatePool(ctx, c, material, func(slot azurevm.PoolSlotResult) { fmt.Fprintf(stderr, "%s: %s\n", slot.Name, slot.Outcome) })
+			if err := writeJSON(stdout, result); err != nil {
+				return err
+			}
+			return createErr
+		}
 		result, createErr := service.Create(ctx, c, material)
 		// Always emit recovery IDs, even if Azure's response was lost or polling timed out.
 		if err := writeJSON(stdout, result); err != nil {
@@ -116,6 +168,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		return createErr
 	case "status":
+		if c.Pool != nil {
+			result, statusErr := service.PoolStatus(ctx, c)
+			if err := writeJSON(stdout, result); err != nil {
+				return err
+			}
+			return statusErr
+		}
 		result, err := service.Status(ctx, c)
 		if err != nil {
 			return err

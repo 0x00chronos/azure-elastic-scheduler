@@ -4,7 +4,7 @@
 
 目标是把 Azure VM 的生命周期操作封装为清晰、可测试、可供上层调度器调用的 Go 接口，并用 YAML 与 CLI 提供可直接操作的入口。
 
-首版处理 **“按给定规格创建哪个 VM，以及启动、停止、查询它”**，不处理 **“何时扩容、调度多少任务、把任务分配给哪个 worker”**。名称中的 Scheduler 描述项目方向，不意味着已经具备分布式调度能力。
+当前处理 **“按给定规格创建单台 VM，或按明确数量补齐一个 VM 池，以及查询实际数量/状态、单台启停”**，不处理 **“何时扩容、调度多少任务、把任务分配给哪个 worker”**。名称中的 Scheduler 描述项目方向，不意味着已经具备分布式调度能力。
 
 ### 已纳入
 
@@ -14,6 +14,7 @@
 - OS / 空数据磁盘容量和 SKU；cloud-init 或 shebang 初始化文件。
 - 离线校验/计划、Azure 长操作等待、状态查询和安全失败处理。
 - 可复用生命周期 Provider；CLI 是其中一个调用方。
+- 可选池配置、确定性槽位、按数量补齐缺失 VM、分页池成员查询与状态汇总。
 
 ### 未纳入
 
@@ -41,7 +42,7 @@ CLI / 未来调度控制循环
                          Azure Resource Manager
 ```
 
-Azure Identity 使用官方 `azidentity`；ARM 调用使用官方 `armcompute` 与 `armnetwork`。`pkg/azurevm.Provider` 暴露 `Create`、`Start`、`Stop`、`Status`；`Service` 是 SDK 实现，通过 `azurevm.New(subscription, credential, options)` 构造。服务接收上下文，调用者可设置期限和取消。没有 `DefaultAzureCredential` 链，避免在配置错误时意外使用另一身份操作另一订阅。
+Azure Identity 使用官方 `azidentity`；ARM 调用使用官方 `armcompute` 与 `armnetwork`。原有 `pkg/azurevm.Provider` 保留 `Create`、`Start`、`Stop`、`Status` 契约不变；新增 `PoolProvider` 暴露 `CreatePool(ctx, config, material, progress)` 和 `PoolStatus(ctx, config)`，避免强迫旧调用方实现新方法；`Service` 是 SDK 实现，通过 `azurevm.New(subscription, credential, options)` 构造。服务接收上下文，调用者可设置期限和取消。没有 `DefaultAzureCredential` 链，避免在配置错误时意外使用另一身份操作另一订阅。
 
 配置读取与 ARM 调用分离。上层调度器可以复用配置/服务，不必 fork CLI 或执行 shell 命令解析人类日志。未来可将配置生成、任务状态机与 per-VM 协调放在 Provider 外层。
 
@@ -62,6 +63,27 @@ Azure Identity 使用官方 `azidentity`；ARM 调用使用官方 `armcompute` �
 | `stop --poweroff --yes` | 不要求、不读取 | 仅选 SP 时读取 | poweroff + 轮询 | 有 |
 
 因此运维系统可以只保留订阅/资源组/VM 名称与认证配置，仍能启停已有 VM；部署目录被移动或初始化脚本被清理不会阻止停机。`--yes` 是 CLI 的确认门；直接使用 Go Provider 的调用者必须自行实现授权、预算与确认策略。
+
+### 池配置与兼容性
+
+`pool` 为可选对象：
+
+```yaml
+pool:
+  name: workers
+  count: 5
+```
+
+- 没有 `pool` 且没有池参数：保留原单机路径；`vm.name` 是精确 VM 名称。
+- 存在 `pool`：启用池路径，`pool.name` 省略时回退到 `vm.name`，`pool.count` 省略时默认 1。
+- `--count N` 仅允许 `plan` / `create`，覆盖当次期望数量并启用池路径；不改写 YAML。
+- `--pool NAME` 仅允许 `plan` / `create` / `status`，覆盖当次稳定池身份并启用池路径；不改写 YAML。
+- 因此旧 YAML 上 `create --count N` 后必须用 `status --pool <原 vm.name>` 查询池；直接 `status` 仍是旧版单机查询。推荐把池名写回配置，避免歧义。
+- 池名只允许小写 ASCII 字母、数字、连字符，字母开头、字母/数字结尾，长度 1–53；数量 1–100。
+- 槽位固定为 `<pool>-001` … `<pool>-100`。数量是要补齐的槽位上界，不是要追加的台数；降低数量不会停止/删除范围外 VM。
+- 用户标签单机上限 47，池模式上限 45，保留工具、操作、VM、池和槽位标签的空间。
+
+池模式不改变本地文件/凭据校验规则；`status` 不依赖公钥或初始化文件。`start` / `stop` 拒绝池配置和池参数，只接受精确 VM 目标配置，防止无意批量启停。
 
 ### 磁盘
 
@@ -99,6 +121,8 @@ OS 与数据盘分别指定 `size_gib`、`sku`。数据盘 LUN 必须唯一，�
 
 ## 5. 创建流程
 
+### 5.1 单机：仅新建，不接管
+
 ```text
 校验 --yes
     → 校验 YAML + 读取 SSH 公钥/初始化文件
@@ -118,9 +142,32 @@ OS 与数据盘分别指定 `size_gib`、`sku`。数据盘 LUN 必须唯一，�
 
 生成的 operation ID、VM/NIC 上的归属标签及包含 operation ID 的磁盘名称用于核对本次资源。VM 标签不会被假定自动传给磁盘；清理磁盘还须核对实际挂接关系与数据保留要求。这些标识不是跨进程锁或持久化事务日志。调度器仍须为目标 VM 串行化变更，并保存任务 ID 到 VM/operation ID 的映射。
 
+### 5.2 池：预检全部目标，再补齐缺失槽位
+
+```text
+展开 pool.name / count → 确定性目标名称列表
+    → 只读检查每个目标槽位
+        404：缺失，可补建
+        精确工具 + 池 + 槽位标签匹配：已有，只跳过
+        其他已有资源或读取错误：整批预检失败，不发起写操作
+    → 按槽位顺序处理
+        已有槽位：记录 skipped，不启动、不更新、不修复
+        缺失槽位：调用单机安全创建流程并添加池/槽位标签
+        首个失败：停止；余下槽位记 not_attempted
+    → 输出逐台结果、错误与可能残留资源的恢复标识
+```
+
+创建认领要求目标名称、`aes-managed-by=azure-elastic-scheduler`、`aes-pool=<pool>`、`aes-slot=<完整槽位 VM 名称>` 一致。只匹配 VM 名前缀不构成认领依据。即使已有槽位 VM 处于 Failed 或 Deallocated，也只跳过，不试图把它“修好”或启动；应由明确授权的后续流程处理。
+
+预检覆盖全部**期望槽位**，因此后面的槽位冲突不会在前面创建一半之后才被发现。但预检不是数据库事务或分布式锁；预检后仍可能发生竞争，单机条件创建继续防止覆盖已有 VM。缺失槽位顺序执行，不并发轰击 ARM，也不在失败后自动换名字躲避冲突。
+
+池只是稳定身份与显式数量的创建集合，不是自动控制循环。重复执行能够补齐仍缺失的槽位，但不会重新创建或更新精确归属的已有槽位；同样不清除上次部分失败可能留下的 NIC/磁盘。调整 `vm.size`、镜像或磁盘配置只影响之后新建的槽位，不会统一池内已有规格。
+
+池创建结果包含 `pool`、`desired_count`、`complete`、`created`、`existing_not_modified`、`failed`、`not_attempted` 和逐台 `instances`（`name`、`outcome`、可选 `create`/`error`）。`complete` 仅说明期望槽位均已新建或被精确认领为已存在，不是就绪/健康声明。Go API 的 progress 回调为可选、同步通知；不得在回调中对同一池发起竞争操作。
+
 ## 6. 长操作、超时与部分失败
 
-Azure 创建/启停通常是长运行操作。程序发起操作后等待 poller，受传入 `context` 与 CLI `--timeout` 约束。
+Azure 创建/启停通常是长运行操作。程序发起操作后等待 poller，受传入 `context` 与 CLI `--timeout` 约束。池内所有预检和顺序创建共享一次命令的总期限，不是每台 VM 重置超时；较大批次应设置足够但有界的期限。
 
 关键原则：**客户端超时、断网或取消，不保证 Azure 服务端操作已停止。** 不据此自动删除资源或重新创建。
 
@@ -137,9 +184,29 @@ Azure 创建/启停通常是长运行操作。程序发起操作后等待 poller
 
 首版**不自动回滚、不提供 delete**。自动清理需要明确“谁拥有资源”、可靠持久化记录和对已附着磁盘的保护；这些不是一次失败后按名称猜测就能安全完成的。操作者只有在核对资源身份、标签、连接关系与数据保留要求后，才能单独删除确定属于自己的残留资源。
 
-重试 `create` 遇到已存在 VM 会停止，而不是继续变更它；因此它是“仅新建”而不是 reconciliation/upsert。SDK 的传输级重试也不等于完整工作流的幂等事务。
+单机重试 `create` 遇到已存在 VM 会停止，而不是继续变更它；池模式只会跳过精确归属的已存在槽位。两者都不是配置 reconciliation/upsert。池创建部分失败时，已成功资源不回滚，后续 `not_attempted` 槽位没有发起创建；失败槽位的服务端结果可能仍不确定，需查询后判断。SDK 的传输级重试也不等于完整工作流的幂等事务。
 
 ## 7. 状态语义与调度接入
+
+### 7.1 池数量来自实际资源，而非 YAML count
+
+池状态遍历**指定资源组全部分页 VM**，按 `aes-managed-by` 与 `aes-pool` 精确匹配识别成员，再查询每个成员的 provisioning / instance view。池成员列表不以 YAML `count` 为截断条件，也不只匹配名称前缀；即使数量从 5 降到 3，原来的第 4、5 台仍计入实际总数。
+
+- `summary.total`：列表完整时为实际池成员数量，包含 provisioning Failed 的 VM；分页不完整时为 `null`，不把不确定数量伪装成精确总数。
+- `summary.known_total`：本次已发现的成员数；列表不完整时仅为下界。
+- `summary.running` / `deallocated` / `stopped` / `unknown`：电源状态汇总。除前三种以外的过渡状态、未知和单台查询失败归入 unknown；逐台仍保留实际可获得的电源状态。
+- `summary.status_errors`：单台状态查询失败数，逐台保留错误，不能让这类成员悄悄消失。
+- 逐台结果：保留资源身份、状态与错误，便于对照汇总定位异常。
+- `list_complete`：是否成功读取完整分页列表。后续页失败时保留先前页结果，返回 `list_complete: false`、`summary.total: null` 和错误/非零退出码；`known_total` 不能作为完整容量依据。
+- `partial`：分页或任意单台状态查询出错时为 true，并非零退出。仅单台状态查询失败但列表完整时，`total` 仍是精确的成员资源数；不等于成功查询状态的数量。
+
+单台状态查询失败不应被解释为成员不存在。分页失败也不应促使调度器根据偏小总数自动补建。消费方必须先检查错误和完整性，再使用汇总做决策。
+
+标签是归属元数据而非安全边界；具备标签写权限的主体可以更改或伪造归属。生产环境需要 RBAC、资源范围隔离和上层持久化所有权记录，不能仅用标签证明租户身份。
+
+> 池 `status` 是跨分页及逐机查询的**非原子观察**，不是同一时刻的事务快照；在查询期间删除、改标签或改变电源状态会产生逐机错误/unknown。`total` 表示本次完整清单观察到的匹配 VM 数，不是最终输出时刻的运行容量。若服务返回无效名称或超出指定资源组/订阅的 ID，则排除该记录、显式报错并令 `total: null`，避免将外部资源计入本池。
+
+### 7.2 管理面、电源与业务就绪互相独立
 
 Azure provisioning state、power state 与业务就绪状态是三个独立维度：
 
@@ -147,7 +214,7 @@ Azure provisioning state、power state 与业务就绪状态是三个独立维�
 ARM Succeeded ≠ PowerState/running ≠ cloud-init 完成 ≠ worker 可接任务
 ```
 
-首版能查询前两者，不推断后两者。真实弹性调度控制循环应自行实现：
+当前能查询前两者，按池汇总 VM 数量，但不推断后两者，也不将 running 数量命名为“正在执行任务/已就绪 worker 数量”。真实弹性调度控制循环应自行实现：
 
 1. 从任务队列/容量目标产生 desired capacity。
 2. 获取 VM 级租约或串行化锁，明确资源预算与最大并发。
@@ -168,11 +235,13 @@ ARM Succeeded ≠ PowerState/running ≠ cloud-init 完成 ≠ worker 可接任�
 - 不在计划、状态或常规日志中打印凭据或 custom data 正文。
 - 不接收任意 endpoint、任意命令模板或隐式 credential fallback。
 - 预检权限错误、网络错误与 404 分开处理；不能因为读不到资源就覆盖创建。
-- 对原有资源不接管，对失败资源不自动删除；以安全和数据保留优先。
+- 对原有资源不接管，对失败资源不自动删除；池模式只跳过精确归属的已有槽位。
+- 降低 count 不缩容，start/stop 不接受池配置；避免隐式批量停止任务。
+- 所有目标先预检归属冲突，但不将预检误当分布式互斥；同池写操作应由调用方串行化。
 
 ## 9. 测试与落地验证
 
-本地应覆盖严格 YAML、操作级验证、身份选择、路径解析、数据大小/编码边界、磁盘 LUN、请求构造、已有资源防覆盖、无公网 IP、Detach、默认 deallocate 和模拟 ARM 轮询/错误。
+本地应覆盖严格 YAML、操作级验证、身份选择、路径解析、数据大小/编码边界、磁盘 LUN、请求构造、已有资源防覆盖、无公网 IP、Detach、默认 deallocate 和模拟 ARM 轮询/错误。池模式还应覆盖 count 默认/覆盖/边界、稳定命名、用户标签上限、归属冲突零写入、已有槽位跳过、失败后 not_attempted、低 count 不删除、分页汇总、单台状态失败和分页失败部分结果。
 
 `make check` 执行格式、静态检查、race 单元测试与构建。CI 不包含 Azure 登录、真实 secret 或部署权限。**模拟测试通过不是 live integration 已通过。**
 
@@ -184,5 +253,7 @@ ARM Succeeded ≠ PowerState/running ≠ cloud-init 完成 ≠ worker 可接任�
 - 分别验证 cloud-init 成功/失败，确认 ARM 成功没有被误当业务 Ready。
 - 验证同名 VM 拒绝、权限不足、配额不足、取消/超时后的恢复。
 - 验证 deallocate 与 poweroff 的状态差异，并核对账单与残留资源。
+- 用小池验证重复 create 只补缺失槽位、标签冲突拒绝、count 降低不缩容，以及 status 包含期望槽位数量之外的同池 VM 和失败 VM（但排除其他资源组/订阅）。
+- 检查 status 不完整结果不会触发上层错误扩容，且池 start/stop 被拒绝。
 
 该清单是部署方后续验收步骤，本次工程构建不执行真实云端操作。

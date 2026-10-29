@@ -18,6 +18,10 @@ func tags(c config.Config, operation string) map[string]*string {
 	out["aes-managed-by"] = to.Ptr("azure-elastic-scheduler")
 	out["aes-operation"] = to.Ptr(operation)
 	out["aes-vm"] = to.Ptr(c.VM.Name)
+	if c.Pool != nil {
+		out["aes-pool"] = to.Ptr(c.PoolName())
+		out["aes-slot"] = to.Ptr(c.VM.Name)
+	}
 	return out
 }
 
