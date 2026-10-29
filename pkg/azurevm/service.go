@@ -86,6 +86,9 @@ func (s *Service) Create(ctx context.Context, c config.Config, material config.M
 	return s.createVM(ctx, c, material)
 }
 func (s *Service) createVM(ctx context.Context, c config.Config, material config.Material) (CreateResult, error) {
+	return s.createVMWithRecorder(ctx, c, material, nil)
+}
+func (s *Service) createVMWithRecorder(ctx context.Context, c config.Config, material config.Material, record func(CreateResult) error) (CreateResult, error) {
 	result := CreateResult{VMID: vmID(c), Stage: "preflight", InitStatus: "not_verified"}
 	if err := s.target(c); err != nil {
 		return result, err
@@ -127,6 +130,11 @@ func (s *Service) createVM(ctx context.Context, c config.Config, material config
 		return result, safeError("check NIC existence", err)
 	}
 	result.Stage = "nic_create_requested"
+	if record != nil {
+		if err := record(result); err != nil {
+			return result, errors.New("persist create recovery IDs before NIC mutation failed; stopped")
+		}
+	}
 	nicPoller, err := s.nics.BeginCreateOrUpdate(ctx, c.Azure.ResourceGroup, nicName, BuildNIC(c, result.OperationID), nil)
 	if err != nil {
 		return result, safeError("create NIC (outcome may be uncertain)", err)
@@ -139,6 +147,11 @@ func (s *Service) createVM(ctx context.Context, c config.Config, material config
 		return result, errors.New("NIC response ID mismatch; no VM was requested")
 	}
 	result.Stage = "nic_created_vm_create_requested"
+	if record != nil {
+		if err := record(result); err != nil {
+			return result, errors.New("persist create recovery IDs before VM mutation failed; NIC retained")
+		}
+	}
 	vmPoller, err := s.vms.BeginCreateOrUpdate(ctx, c.Azure.ResourceGroup, c.VM.Name, BuildVM(c, material, result.NICID, result.OperationID), &armcompute.VirtualMachinesClientBeginCreateOrUpdateOptions{IfNoneMatch: to.Ptr("*")})
 	if err != nil {
 		return result, safeError("create VM (NIC retained; VM outcome may be uncertain)", err)

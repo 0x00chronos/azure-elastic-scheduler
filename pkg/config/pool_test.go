@@ -128,3 +128,29 @@ func TestNumericValidationBoundsAliasExpansion(t *testing.T) {
 		t.Fatalf("expected bounded alias validation; got %v", err)
 	}
 }
+
+func TestScaleZeroAndMinimalConfiguration(t *testing.T) {
+	c := validConfig()
+	c.Pool = &Pool{Name: "workers", Count: poolCount(0)}
+	if err := c.ValidateScalePool(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ValidateScale(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ValidateCreate(); err == nil {
+		t.Fatal("create allowed count zero")
+	}
+	c.VM = VM{Name: "workers"}
+	c.Azure.Location = ""
+	c.Network = Network{}
+	if err := c.ValidateTarget(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ValidateScalePool(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ValidateScale(); err == nil {
+		t.Fatal("expansion accepted missing creation spec")
+	}
+}

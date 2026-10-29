@@ -420,3 +420,29 @@ func validateNumericNodes(node *yaml.Node, path string, depth int, budget *int) 
 	}
 	return nil
 }
+
+// ValidateScale permits desired zero only in the explicit scale workflow.
+// All creation inputs remain required because a pool can contain missing slots.
+func (c Config) ValidateScale() error {
+	if err := c.ValidateScalePool(); err != nil {
+		return err
+	}
+	p := *c.Pool
+	n := 1
+	p.Count = &n
+	c.Pool = &p
+	return c.ValidateCreate()
+}
+func (c Config) ValidateScalePool() error {
+	if c.Pool == nil {
+		return errors.New("pool configuration is required")
+	}
+	if c.PoolCount() < 0 || c.PoolCount() > MaxPoolCount {
+		return fmt.Errorf("scale count must be 0-%d", MaxPoolCount)
+	}
+	p := *c.Pool
+	n := 1
+	p.Count = &n
+	c.Pool = &p
+	return c.ValidatePool()
+}

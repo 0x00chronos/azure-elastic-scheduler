@@ -1,6 +1,8 @@
 # 示例占位符不是可部署环境；先替换 UUID、资源 ID、区域与规格。
 # 建议复制为 pool.local.yaml（已在 .gitignore 中排除）。
-# 此示例补齐 workers-001 到 workers-005；降低 count 不会缩容/删除。
+# create 补齐 workers-001 到 workers-005；降低 count 后执行 create 不会缩容。
+# scale --count N --plan-out FILE 在线只读规划；确认 apply 会删除多余 VM 和独占磁盘/NIC。
+# scale 目标可为 0（清空受管池）；create 仍要求 1–100。
 version: 1
 azure:
   subscription_id: "11111111-1111-1111-1111-111111111111"

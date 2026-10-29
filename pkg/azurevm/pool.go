@@ -165,7 +165,7 @@ func (s *Service) PoolStatus(ctx context.Context, c config.Config) (PoolStatusRe
 	if err := s.target(c); err != nil {
 		return result, err
 	}
-	if err := c.ValidatePool(); err != nil {
+	if err := c.ValidateScalePool(); err != nil {
 		return result, err
 	}
 	pager := s.vms.NewListPager(c.Azure.ResourceGroup, nil)

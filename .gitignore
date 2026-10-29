@@ -48,3 +48,11 @@ coverage.*
 id_rsa*
 id_ed25519*
 .DS_Store
+
+# Scale operation state
+# Local infrastructure manifests and recovery state (not source examples).
+scale-plan*.json
+*.pending.json
+*.completed.json
+.aes-state/
+scale-state/

@@ -1,6 +1,6 @@
 # Azure Elastic Scheduler
 
-面向弹性计算调度的 **Azure 虚拟机生命周期 Provider**：通过 Go 与 Azure 官方 SDK，根据 YAML 创建、启动、停止和查询 Linux VM。
+面向弹性计算调度的 **Azure 虚拟机生命周期 Provider**：通过 Go 与 Azure 官方 SDK，根据 YAML 创建、启动、停止、查询 Linux VM，并通过审阅后的在线计划调整池数量。
 
 仓库：[0x00chronos/azure-elastic-scheduler](https://github.com/0x00chronos/azure-elastic-scheduler)（私有，需授权访问）。
 
@@ -11,11 +11,12 @@
 - 明确选择 SP、用户 `az login` 或托管标识认证，失败不会偷偷切换身份。
 - YAML 定义订阅、区域、VM 规格、OS/数据磁盘大小与 SKU、自定义镜像、SSH 公钥与初始化文件。
 - 使用已有资源组和子网；新建私有 NIC，**不创建公网 IP、不打开入站规则**。
-- `validate` / `plan` 离线检查；`create` / `start` / `stop` 需要显式 `--yes`。
+- `validate` / `plan` 离线检查；`scale --plan-out` 在线只读生成数量调整计划；所有执行变更需要显式确认。
 - `stop` 默认 **deallocate**；只有加 `--poweroff` 才仅关闭来宾电源。
 - 单机创建前检查同名 VM；池模式支持 `--count` 补齐缺失 VM，已有明确归属的槽位只跳过、不更新。
 - 池状态按资源组与归属标签统计实际 VM 总数及运行/释放/停止/未知状态，不把期望数量当作实际数量。
-- 长操作轮询与超时；失败后保留现场，不自动删除 VM、NIC 或磁盘。
+- `scale` 支持按期望数量扩缩池：缩容会显式删除多余 VM 及已证明独占归属的 OS/数据盘、NIC，需先保存并审阅计划。
+- 长操作轮询与超时；失败保留尚存现场和恢复日志，不自动回滚、重试破坏性步骤或清理残留。
 - Azure Public 与 Azure China 云端点配置。
 
 ## 1. 构建与本地检查
@@ -72,7 +73,7 @@ cp "$HOME/.ssh/id_ed25519.pub" examples/id_ed25519.pub
 | `azure.cloud` | `public`（默认）或 `china` |
 | `pool` | 可选；配置后启用池模式；无此字段/池参数时维持旧版单机行为 |
 | `pool.name` | 稳定池名；省略时使用 `vm.name`；1–53 位小写 ASCII 字母/数字/连字符，须字母开头、字母或数字结尾 |
-| `pool.count` | 1–100，省略时为 1；表示要补齐的确定性槽位数量，不是缩容目标 |
+| `pool.count` | 省略时为 1；`create` 为 1–100 且只补齐；`scale` 目标与 `status` 可为 0–100；只有确认应用 scale 计划才会缩容 |
 | `network.subnet_id` | 已有子网的完整 ARM ID，须与 `azure.subscription_id` 相同订阅 |
 | `vm.image_id` | Managed Image ARM ID，或 Compute Gallery 的**明确版本** ID，不接受 `latest`、Marketplace URN 或 specialized 镜像 |
 | `vm.os_disk.size_gib` | 1–4095 GiB；还需满足镜像最低容量 |
@@ -179,7 +180,7 @@ az account set --subscription YOUR_CHINA_SUBSCRIPTION_ID
 
 `status` / `start` / `stop` 只需要目标与所选身份的配置，不读取本地 SSH 公钥或初始化文件；可以使用 [`examples/target.yaml`](examples/target.yaml) 的精简配置。
 
-**费用提醒**：`deallocate` 不等于删除。磁盘、快照、网络等资源可能继续计费；`poweroff` 的 Stopped/Allocated 状态仍计计算费用。再次启动还可能因区域容量不足而失败。详见 [Azure VM 状态与计费](https://learn.microsoft.com/en-us/azure/virtual-machines/states-billing)。
+**费用提醒**：`deallocate` 不等于删除，更不同于下文会销毁磁盘数据的 `scale` 缩容。磁盘、快照、网络等资源可能继续计费；`poweroff` 的 Stopped/Allocated 状态仍计计算费用。再次启动还可能因区域容量不足而失败。详见 [Azure VM 状态与计费](https://learn.microsoft.com/en-us/azure/virtual-machines/states-billing)。
 
 ## 6. 批量数量与池状态
 
@@ -218,7 +219,7 @@ vm:
 - 所有目标槽位先进行只读归属预检。有同名但非本工具/本池/本槽位所属的 VM，整批在写操作前拒绝；不会接管它。
 - 已有且标签精确匹配的槽位只跳过，**不修改规格、不启动已释放的 VM、不修复失败 VM**。`create` 成功/跳过不意味着所有 VM 处于 running。
 - 缺失槽位顺序创建；首个失败即停止，后续未处理槽位记为 `not_attempted`。保留每台结果与恢复 ID，不自动回滚已成功的 VM/NIC/磁盘。
-- 将数量从 5 改为 3 **不会停止或删除** `workers-004`、`workers-005`；状态查询仍包含它们。首版只做扩容补齐，不做隐式缩容。
+- 将数量从 5 改为 3 **不会停止或删除** `workers-004`、`workers-005`；状态查询仍包含它们。`create` 只做扩容补齐，不做隐式缩容；需要删除多余 VM 时必须使用下文独立的 `scale` 计划/应用流程。
 - CLI `--count` / `--pool` 只影响当次命令，不保存到 YAML。长期使用请把正确的 `pool.name`、`pool.count` 写入配置。
 
 ### status 统计什么
@@ -246,11 +247,77 @@ vm:
 ./bin/azure-elastic-scheduler status --config examples/vm.local.yaml --pool worker-dev-001
 ```
 
-`--count` 仅用于 `plan` / `create`；`--pool NAME` 可用于 `plan` / `create` / `status`。显式 `--pool` 也会启用池模式；不要用它来选择单机资源名。
+在上述生命周期命令中，`--count` 用于 `plan` / `create`，`--pool NAME` 用于 `plan` / `create` / `status`；另可用于 `scale` 规划阶段；scale apply 禁止 `--count`，而 `--pool` 如提供必须与 manifest 中的池名完全一致。显式 `--pool` 也会启用池模式；不要用它来选择单机资源名。
 
 `start` / `stop` **仍然只操作一台 VM**，会拒绝池配置/池参数，防止无意批量启停。需要操作某台时，复制 [`examples/target.yaml`](examples/target.yaml)，将 `vm.name` 改为精确槽位名（例如 `workers-003`），且不包含 `pool` 字段，再执行单机命令。暂停 VM 前仍须由业务侧 drain 任务。
 
-## 7. 初始化完成不等于 ARM 创建完成
+## 7. 按期望数量扩缩池：在线计划 → 审阅 → 应用
+
+> **不可逆数据删除**：`scale` 缩容不是 deallocate。它会删除多余 VM，随后显式删除其独占的 managed OS 磁盘、数据盘和 NIC。磁盘数据可能永久丢失；本工具不备份、不 drain 任务，也不验证业务是否可以中断。先在外部完成备份/保留策略、停止派单和 drain，再确认应用。目标 `0` 意味着删除整个受管池中符合证明条件的 VM 及其这些附属资源。
+
+### A. 在线只读生成计划
+
+规划先读取实际池库存。**纯缩容或清空到 0** 可使用精简目标/池配置，不读取本地 SSH 公钥、初始化文件或镜像；可参考 [`examples/pool-target.yaml`](examples/pool-target.yaml)。只有发现期望范围内有缺失槽位、需要创建时，才要求完整创建配置、公钥/初始化材料及镜像检查，并把其内容哈希绑定到计划。选择 SP 时需要可用 secret，因为两种规划都会查询 Azure：
+
+```bash
+./bin/azure-elastic-scheduler scale \
+  --config examples/pool.local.yaml --count 3 \
+  --plan-out scale-plan.json
+```
+
+这与旧的 `plan` 命令不同：
+
+| 命令 | Azure 访问 | 用途 |
+| --- | --- | --- |
+| `plan --config ...` | 无，离线 | 预览创建配置；不能用于缩容确认 |
+| `scale --count N --plan-out FILE` | 只读查询 | 基于实际池/附着资源生成可审阅的增删清单 |
+| `scale --apply-plan FILE ...` | 先重验，再按确认执行变更 | 应用该清单的目标数量 |
+
+`scale` 的目标为 **0–100**。规划保留槽位 `001..N` 中已有的 VM，按升序列出缺失槽位，按最高槽位优先列出多余 VM。例如现有 5 台、目标 3 台时，保留 `workers-001..003`，删除顺序是 `workers-005`、`workers-004`。保留 VM 不会被改规格或自动启动。执行时先处理全部删除，再补建缺失槽位；有空缺与多余槽位并存时容量可能先下降，不承诺保持可用容量。
+
+审阅 JSON 中的 `cloud`、`subscription_id`、`resource_group`、`pool`、`observed_count`、`desired_count`、`keep`、`create` 和 **`delete_highest_slot_first` 内每个 VM/磁盘/NIC 的完整 ID 与 unique ID**，然后记录其 `sha256`。计划不包含 secret 值、公钥或初始化正文，但资源标识和布局仍应按运维资料保管。
+
+`sha256` 是程序对规范化 manifest 内容生成的摘要，**不是直接对 JSON 文件运行 `sha256sum` 的结果**，也不是签名、凭据或自动授权。不要修改审阅后的计划；需要更改时重新生成、重新审阅。
+
+### B. 应用已审阅的计划
+
+先确保**外部单写者窗口**：暂停其他调度器/流水线，禁止同池的 Portal 或其他 API 写入。若清单包含删除，完成备份和任务排空后再执行：
+
+```bash
+# 用已审阅计划里的 sha256 替换占位字符串，不能把它当作无需检查的确认码。
+./bin/azure-elastic-scheduler scale \
+  --config examples/pool.local.yaml --apply-plan scale-plan.json \
+  --yes --confirm-delete "PASTE_SHA256_FROM_REVIEWED_PLAN" \
+  --ack-no-drain --ack-single-writer
+```
+
+- 所有 apply 都要求 `--yes --ack-single-writer`；`--ack-single-writer` 只确认你已在外部落实串行写入，**不会获取分布式锁**。
+- 只有清单非空删除时，才额外要求 `--confirm-delete` 与 manifest `sha256` 精确一致，以及 `--ack-no-drain`。后者仅承认工具不负责 drain，**不会停止接单、等待任务或备份磁盘**。
+- apply 不接受 `--count`；`--pool` 仅用于显式选择与 manifest 完全一致的池，不能改写已审阅目标；认证可轮换，但实际资源身份和该计划涉及的目标/创建规格/材料必须通过重新校验。纯缩容计划不依赖无关创建文件。
+- 应用前会重新读取 Azure、重建计划并比较；资源身份、附着关系或配置漂移时停止，要求重新规划。每个变更步骤前还会重新检查相关资源。
+- 删除 VM 的长操作完成并再次 `GET` 确认 404 后，才重新读取计划中的磁盘/NIC；确认 exact unique ID、已脱离和仍满足独占条件后逐个显式删除。不会删除 VNet、子网、公网 IP 或共享资源。
+- 归属证明不完整、共享磁盘、非受管磁盘、外部附属资源、非规范槽位名或跨资源范围等情况会拒绝规划/应用，而不是按名称猜测并继续。
+
+**重要并发限制**：Azure SDK 的这些 DELETE 没有本实现可用的 `If-Match` 条件删除保障。重新 GET 与 DELETE 之间仍有竞态窗口；即使完整核对 UUID，也不能在外部并发替换资源时承诺原子安全。必须落实单写者窗口，确认参数不能消除此限制。
+
+### C. 本地锁、持久日志与中断恢复
+
+`--state-dir` 可指定本地状态目录；默认使用 `$XDG_STATE_HOME/azure-elastic-scheduler`，未设置时为 `~/.local/state/azure-elastic-scheduler`。本地日志的目录同步和锁已在 Linux 验证；其他操作系统须先确认文件系统持久化语义，不能跳过失败的同步检查。同资源范围的相关 CLI 进程必须使用同一个持久目录，容器应挂载持久卷。进度写入 stderr，结果 JSON 写入 stdout。
+
+该目录保存操作锁、审阅清单与逐步恢复日志；scale 每次变更前先持久记录。锁的作用域是 **cloud + subscription + resource group**：同一宿主、同一状态目录中，该范围内的所有本工具 mutation（包括单机 create/start/stop）都会串行化，不仅仅是一个池。它**不是跨宿主分布式锁**，也不能阻止 Portal、其他 SDK 程序或不同目录里的进程。
+
+发生部分失败、超时、取消或进程中断时：
+
+1. 立即停止后续变更，保留日志及已经创建/尚未删除的资源；服务端动作可能仍在运行。
+2. 不要直接再次 apply；没有自动破坏性重试或 resume。待恢复记录会在本地阻止同云/订阅/资源组的后续变更（包括旧版单机启停）；`status` 和离线 `plan` 仍可用于诊断。
+3. 使用完整资源 ID、unique ID、附着关系、Azure Activity Log 和 `status` 逐项核实真实最终结果；只看 VM 数量不足以证明磁盘/NIC 清理状态。
+4. 由操作者明确完成必要的恢复/清理、确认没有在途动作或其他写者后，才能按实际状态处理 pending/lock 记录，再重新生成并审阅计划。**不要通过换 `--state-dir`、清空缓存或盲删锁文件绕过恢复保护。**
+
+阻断错误会指出具体恢复文件路径；`*.pending.json` 保留审阅清单/逐步结果，`*.lock` 记录进程与开始时间，成功完成的记录归档为 `*.completed.json`。进程号本身不能证明旧进程已退出，处理遗留锁前仍须核实。
+
+保留已完成与失败的审阅计划/日志供审计；生产建议显式选择不会被清理的持久 `--state-dir`，本地恢复目录不是备份系统。更详细的身份与竞态证明见 [设计文档](docs/design.md)。
+
+## 8. 初始化完成不等于 ARM 创建完成
 
 `create` 成功仅说明 Azure 管理面的长操作成功，**不表示 cloud-init / 业务 worker 已就绪**。cloud-init 可以在 Azure 上报 VM ready 后继续运行，甚至失败。必须通过私有网络进入 VM，再检查：
 
@@ -265,11 +332,11 @@ sudo cat /var/lib/azure-elastic-scheduler/bootstrap-ready
 
 ## 权限、安全与恢复
 
-- 创建时需要目标资源组内 VM/NIC/磁盘相关读写权限、子网 `read` / `join/action`，以及源 Managed Image 的读取或 Gallery 镜像定义与版本的读取/使用权限；跨资源组镜像与网络需单独授权。单机状态查询需要 VM 及 instance-view 读取；池状态还需要资源组内 VM 列表读取权限；启停需要对应 action。用自定义角色或精确作用域组合落实最小权限，而不是默认给订阅 Owner。
+- 创建时需要目标资源组内 VM/NIC/磁盘相关读写权限、子网 `read` / `join/action`，以及源 Managed Image 的读取或 Gallery 镜像定义与版本的读取/使用权限；跨资源组镜像与网络需单独授权。单机状态查询需要 VM 及 instance-view 读取；池状态还需要资源组内 VM 列表读取权限；启停需要对应 action。scale 规划需读取相关 VM/磁盘/NIC 的详细元数据，apply 还需清单内资源的删除权限及可能的创建权限。用自定义角色或精确作用域组合落实最小权限，而不是默认给订阅 Owner。
 - 例如 Virtual Machine Contributor 在目标资源组可作为起点，但仍要核对其网络/镜像权限和资源作用域；本项目不自动授予任何角色。生产落地应按租户策略审查实际需要的 actions。
-- 单机 `create` 拒绝已经存在的目标 VM；池模式仅跳过精确匹配工具/池/槽位归属的已存在 VM；不要把它用于配置更新。OS/数据磁盘使用 `DeleteOption=Detach`，避免将来误删 VM 时连带删除数据。
+- 单机 `create` 拒绝已经存在的目标 VM；池模式仅跳过精确匹配工具/池/槽位归属的已存在 VM；不要把它用于配置更新。OS/数据磁盘使用 `DeleteOption=Detach`，避免 VM 删除自动连带删除数据；**已确认的 scale 缩容会在 VM 删除后另外显式删除这些磁盘**。
 - 每次创建使用独立 operation ID 和唯一 NIC 名称，VM/NIC 标签用于核对归属；磁盘名称也带 operation ID，但不要假设 VM 标签会自动继承到磁盘。失败/取消/超时后**不自动回滚删除**。先 `status`，再查 Azure Activity Log 和实际资源；超时并不能证明服务端操作没有成功。
-- 首版没有 `delete` 命令。清理残留资源必须由操作者核对完整资源 ID、归属标签、NIC 附着情况与磁盘数据后单独执行；不要仅按名称前缀批量删除。
+- 没有通用 `delete` 或按前缀清理命令。已确认的 `scale` 缩容只删除清单中证明独占归属的 VM/磁盘/NIC；部分失败残留仍须按恢复日志核对后单独处理，不会自动搜集并删除孤儿资源。
 - `plan` 不输出 secret、公钥或初始化正文；不要启用 SDK HTTP body/debug 日志来记录请求，ARM custom data 不是 secret store。
 - 两个调度进程不要并发操作同一 VM 或池。首版不是分布式协调器，批量预检也不是事务锁，需由上层实现每 VM/池串行化或租约。
 

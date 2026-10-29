@@ -259,8 +259,10 @@ func TestInvalidPoolAndSingleVMMethodsMakeNoRESTCalls(t *testing.T) {
 			if _, err := service.CreatePool(context.Background(), c, testMaterial(t), nil); err == nil {
 				t.Fatal("invalid pool count accepted")
 			}
-			if _, err := service.PoolStatus(context.Background(), c); err == nil {
-				t.Fatal("invalid status pool count accepted")
+			if count != 0 {
+				if _, err := service.PoolStatus(context.Background(), c); err == nil {
+					t.Fatal("invalid status pool count accepted")
+				}
 			}
 			if len(*records) != 0 {
 				t.Fatal("invalid pool queried Azure")
