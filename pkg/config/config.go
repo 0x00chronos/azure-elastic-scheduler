@@ -20,6 +20,7 @@ const MaxCustomDataBytes = 65535
 
 type Config struct {
 	Version int               `yaml:"version"`
+	Logging Logging           `yaml:"logging,omitempty" json:"-"`
 	Pool    *Pool             `yaml:"pool,omitempty"`
 	Azure   Azure             `yaml:"azure"`
 	Auth    Auth              `yaml:"auth"`
@@ -33,6 +34,35 @@ type Config struct {
 type Pool struct {
 	Name  string `yaml:"name,omitempty"`
 	Count *int   `yaml:"count,omitempty"`
+}
+
+// Logging controls diagnostics only; it is excluded from scale creation-spec hashes.
+type Logging struct {
+	Level  string `yaml:"level,omitempty"`
+	Format string `yaml:"format,omitempty"`
+}
+
+func (l Logging) Validate() error {
+	switch l.Level {
+	case "", "debug", "info", "warn", "error":
+	default:
+		return errors.New("logging.level must be debug, info, warn or error")
+	}
+	switch l.Format {
+	case "", "text", "json":
+	default:
+		return errors.New("logging.format must be text or json")
+	}
+	return nil
+}
+func (l Logging) Defaults() Logging {
+	if l.Level == "" {
+		l.Level = "info"
+	}
+	if l.Format == "" {
+		l.Format = "text"
+	}
+	return l
 }
 
 const MaxPoolCount = 100
@@ -145,6 +175,9 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return c, err
 	}
+	if err := c.Logging.Validate(); err != nil {
+		return c, err
+	}
 	c.baseDir = filepath.Dir(abs)
 	if c.Azure.Cloud == "" {
 		c.Azure.Cloud = "public"
@@ -154,6 +187,9 @@ func Load(path string) (Config, error) {
 
 // ValidateTarget checks only fields used by status/start/stop. It never reads create files.
 func (c Config) ValidateTarget() error {
+	if err := c.Logging.Validate(); err != nil {
+		return err
+	}
 	if c.Version != 1 {
 		return errors.New("version must be 1")
 	}

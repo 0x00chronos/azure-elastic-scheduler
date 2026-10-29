@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
+	"time"
 
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/config"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
@@ -34,6 +36,10 @@ func (s *Service) ExecuteScale(ctx context.Context, c config.Config, m config.Ma
 	if err := sameManifest(plan, fresh); err != nil {
 		return result, err
 	}
+	succeeded := false
+	finish := s.operation(ctx, "scale-apply", c, "")
+	defer func() { finish(succeeded) }()
+	s.progress(ctx, slog.LevelInfo, "scale-apply", c, "", "manifest_rechecked", slog.String("plan_sha256", plan.Digest), slog.Int("delete_count", len(plan.Delete)), slog.Int("create_count", len(plan.Create)))
 	for _, target := range plan.Delete {
 		result.Steps = append(result.Steps, ScaleStep{Action: "delete_vm", ResourceID: target.VM.ID, State: "not_attempted"})
 		for _, asset := range target.Disks {
@@ -87,18 +93,34 @@ func (s *Service) ExecuteScale(ctx context.Context, c config.Config, m config.Ma
 			result.Steps[index].State = "failed_or_uncertain"
 			result.Steps[index].Error = err.Error()
 		}
+		resource, action := "", "finalize"
+		if index < len(result.Steps) {
+			resource, action = result.Steps[index].ResourceID, result.Steps[index].Action
+		}
+		s.progress(ctx, slog.LevelWarn, "scale-apply", c, resource, "step_stopped", slog.String("action", action), slog.Bool("reconciliation_required", true))
 		result.Recovery = "STOP: retain this manifest and journal. Inspect exact resource IDs, immutable IDs, attachments and Azure Activity Log. No automatic retry/resume; do not clear recovery state or start a new mutation until a human has reconciled every requested operation."
 		if recordErr := record(); recordErr != nil {
 			err = errors.Join(err, recordErr)
 		}
 		return result, err
 	}
-	request := func() error { result.MutationStarted = true; result.Steps[index].State = "requested"; return record() }
+	var stepStarted time.Time
+	request := func() error {
+		result.MutationStarted = true
+		result.Steps[index].State = "requested"
+		if err := record(); err != nil {
+			return err
+		}
+		stepStarted = time.Now()
+		s.progress(ctx, slog.LevelInfo, "scale-apply", c, result.Steps[index].ResourceID, "step_requested", slog.String("action", result.Steps[index].Action))
+		return nil
+	}
 	complete := func() error {
 		result.Steps[index].State = "completed"
 		if err := record(); err != nil {
 			return err
 		}
+		s.progress(ctx, slog.LevelInfo, "scale-apply", c, result.Steps[index].ResourceID, "step_completed", slog.String("action", result.Steps[index].Action), slog.Int64("duration_ms", time.Since(stepStarted).Milliseconds()))
 		index++
 		return nil
 	}
@@ -222,5 +244,6 @@ func (s *Service) ExecuteScale(ctx context.Context, c config.Config, m config.Ma
 	if err := record(); err != nil {
 		return fail(fmt.Errorf("operations returned success but final recovery record could not be persisted; verify manually"))
 	}
+	succeeded = true
 	return result, nil
 }

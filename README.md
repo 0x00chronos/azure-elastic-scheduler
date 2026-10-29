@@ -11,7 +11,8 @@
 - 明确选择 SP、用户 `az login` 或托管标识认证，失败不会偷偷切换身份。
 - YAML 定义订阅、区域、VM 规格、OS/数据磁盘大小与 SKU、自定义镜像、SSH 公钥与初始化文件。
 - 使用已有资源组和子网；新建私有 NIC，**不创建公网 IP、不打开入站规则**。
-- `validate` / `plan` 离线检查；`scale --plan-out` 在线只读生成数量调整计划；所有执行变更需要显式确认。
+- `validate` / `plan` 离线检查；统一 `--dry-run` 预览操作；scale dry-run 在线只读核验，真实变更仍需原有确认。
+- 标准 `log/slog` 运行日志：可选级别与 text/JSON 格式，stderr 日志与 stdout 结果 JSON 分离。
 - `stop` 默认 **deallocate**；只有加 `--poweroff` 才仅关闭来宾电源。
 - 单机创建前检查同名 VM；池模式支持 `--count` 补齐缺失 VM，已有明确归属的槽位只跳过、不更新。
 - 池状态按资源组与归属标签统计实际 VM 总数及运行/释放/停止/未知状态，不把期望数量当作实际数量。
@@ -83,8 +84,33 @@ cp "$HOME/.ssh/id_ed25519.pub" examples/id_ed25519.pub
 | `vm.ssh_public_key_file` | 单个 RSA 或 Ed25519 OpenSSH 公钥，无 `authorized_keys` 选项 |
 | `vm.custom_data_file` | 可选；原始 `#cloud-config` 或 `#!` 脚本，最多 65535 字节；程序只 Base64 编码一次 |
 | `tags` | 单机最多 47 个、池模式最多 45 个用户标签；`aes-` 前缀保留给资源归属跟踪 |
+| `logging.level` | 可选：`debug`、`info`、`warn`、`error`；默认 `info` |
+| `logging.format` | 可选：`text`、`json`；默认 `text` |
 
 文件路径相对于 **YAML 文件所在目录** 解析，也支持绝对路径；不会展开 `~` 或 `${HOME}`。不要把 secret 写入初始化脚本、标签或 YAML。示例 cloud-init 只写入完成标记，不执行磁盘格式化或额外网络下载。
+
+### 日志设置与输出通道
+
+可在 YAML 中增加可选配置：
+
+```yaml
+logging:
+  level: info
+  format: text
+```
+
+`--log-level debug|info|warn|error` 与 `--log-format text|json` 可以分别覆盖 YAML；只覆盖显式提供的字段。例如 YAML 设为 `warn/json` 时，单独传 `--log-level debug` 的结果是 `debug/json`，不会把格式重置为 text。两处都未配置则为 `info/text`。
+
+正常命令的 **stdout 只输出结果 JSON**；运行日志由标准 `log/slog` 写入 **stderr**，包含时间、级别、消息及命令/资源/阶段等事件上下文。JSON 日志是一行一个事件，方便采集；text 适合人工阅读。失败时非零退出并记录一次最终错误，不再重复打印第二条普通 `error:` 文本；最终错误日志不打印环境变量名称或本地路径。部分结果 JSON 仍可能包含逐台错误，供自动化使用。
+
+```bash
+# 离线预览，同时分开保存结果与结构化日志；不会获取 Azure 凭据
+./bin/azure-elastic-scheduler create --config examples/vm.local.yaml --dry-run \
+  --log-level debug --log-format json > result.json 2> run.log
+```
+
+即使 debug 级别也不输出 secret、token、初始化正文、公钥正文或 Azure HTTP 请求/响应 body。CLI 会在创建客户端前禁用 Azure SDK 全局日志监听器，因此故意不启用 `AZURE_SDK_GO_LOGGING`（包括 `all`）；安全诊断请使用 `--log-level debug`。运行日志可含资源 ID 等运维元数据，请按权限保管。stderr 日志**不是** scale 的持久恢复 journal；日志重定向不能替代 `--state-dir`。
+
 
 ## 4. 认证方式（三选一）
 
@@ -123,7 +149,7 @@ export AZURE_CLIENT_SECRET
 unset AZURE_CLIENT_SECRET
 ```
 
-YAML 只存环境变量**名称**；不会展开 `${...}`。`validate` / `plan` 仅检查名称，不要求实际 secret 存在，也不获取 token。选择 SP 执行 Azure 操作时，如果变量不存在或为空会立即失败。生产环境请通过 secret manager 注入，并定期轮换。
+YAML 只存环境变量**名称**；不会展开 `${...}`。`validate` / `plan` 及离线 `create/start/stop --dry-run` 仅校验认证配置，不要求实际 secret 存在，也不获取 token。选择 SP 执行 Azure 操作时，如果变量不存在或为空会立即失败。生产环境请通过 secret manager 注入，并定期轮换。
 
 ### C. Managed Identity
 
@@ -179,6 +205,41 @@ az account set --subscription YOUR_CHINA_SUBSCRIPTION_ID
 ```
 
 `status` / `start` / `stop` 只需要目标与所选身份的配置，不读取本地 SSH 公钥或初始化文件；可以使用 [`examples/target.yaml`](examples/target.yaml) 的精简配置。
+
+### 只预览：统一 `--dry-run`
+
+所有命令都接受 `--dry-run`，但 **dry-run 不等于全部离线**：
+
+| 命令 | dry-run 行为 | 凭据 / Azure API |
+| --- | --- | --- |
+| `create` | 等同离线 `plan`；校验创建配置、公钥/初始化材料，不创建资源 | 不需要 secret，不获取 token，不调用 API |
+| `start` | 只校验目标并输出拟启动动作；不读取创建文件 | 不需要 secret，不获取 token，不调用 API |
+| `stop` | 只校验目标并输出拟 deallocate；加 `--poweroff` 才预览 poweroff | 不需要 secret，不获取 token，不调用 API |
+| `scale --count N` | 查询实际库存/附属资源并输出在线计划；无默认文件产物 | 需要所选身份，调用只读 API |
+| `scale --apply-plan FILE` | 校验保存清单与当前 Azure/配置漂移，**不应用** | 需要所选身份，调用只读 API |
+| `validate` / `plan` | 保留原命令的离线行为 | 不获取 token，不调用 API |
+| `status` | 保留原命令的在线状态查询行为 | 需要所选身份，调用只读 API |
+
+```bash
+# 无 --yes；仅显示将要执行的单机操作
+./bin/azure-elastic-scheduler start --config examples/target.yaml --dry-run
+./bin/azure-elastic-scheduler stop --config examples/target.yaml --dry-run
+./bin/azure-elastic-scheduler stop --config examples/target.yaml --poweroff --dry-run
+
+# 在线只读查询并预览缩至 3 台，不要求 --plan-out，不写默认计划/状态文件
+./bin/azure-elastic-scheduler scale --config examples/pool.local.yaml --count 3 --dry-run
+
+# 在线复核已保存计划；无需 --yes 或删除/排空/单写者确认
+./bin/azure-elastic-scheduler scale --config examples/pool.local.yaml \
+  --apply-plan scale-plan.json --dry-run
+```
+
+dry-run 的 JSON 保持命令各自的契约：`create --dry-run` 与原离线 plan 完全相同；start/stop 包含 `dry_run: true` 和 `mode: offline_no_azure_calls`；scale 规划输出原始已封装摘要的 `ScalePlan`，不额外插入字段破坏摘要；apply 预览输出 `dry_run: true`、`mode: online_read_only`、`manifest_matches: true` 及 `plan`。不要假设所有预览结果都增加同一个标记字段。
+
+所有 dry-run 均不获取本工具操作锁，不创建、更新、删除 state-dir 内的 lock/journal/pending 文件，也不会解除已有恢复阻断。只有明确提供 `scale --dry-run --plan-out FILE` 才会保存所要求的计划文件；shell 重定向也是用户显式指定的输出文件。在线 dry-run 的 Azure SDK/CLI 认证可能使用或更新工具状态目录**之外**的 token 缓存。
+
+预览成功不保证稍后可以执行，不证明权限/配额/资源状态一直不变，更不证明 VM/业务已就绪。真实执行时仍需重新检查，并保留所有原有确认与恢复保护。
+
 
 **费用提醒**：`deallocate` 不等于删除，更不同于下文会销毁磁盘数据的 `scale` 缩容。磁盘、快照、网络等资源可能继续计费；`poweroff` 的 Stopped/Allocated 状态仍计计算费用。再次启动还可能因区域容量不足而失败。详见 [Azure VM 状态与计费](https://learn.microsoft.com/en-us/azure/virtual-machines/states-billing)。
 
@@ -270,7 +331,9 @@ vm:
 | 命令 | Azure 访问 | 用途 |
 | --- | --- | --- |
 | `plan --config ...` | 无，离线 | 预览创建配置；不能用于缩容确认 |
-| `scale --count N --plan-out FILE` | 只读查询 | 基于实际池/附着资源生成可审阅的增删清单 |
+| `scale --count N --plan-out FILE` | 只读查询 | 基于实际池/附着资源生成并保存可审阅的增删清单 |
+| `scale --count N --dry-run` | 只读查询 | 仅输出在线计划；无需 `--plan-out`，默认不写文件 |
+| `scale --apply-plan FILE --dry-run` | 只读查询 | 复核保存计划与当前状态/配置，不执行变更 |
 | `scale --apply-plan FILE ...` | 先重验，再按确认执行变更 | 应用该清单的目标数量 |
 
 `scale` 的目标为 **0–100**。规划保留槽位 `001..N` 中已有的 VM，按升序列出缺失槽位，按最高槽位优先列出多余 VM。例如现有 5 台、目标 3 台时，保留 `workers-001..003`，删除顺序是 `workers-005`、`workers-004`。保留 VM 不会被改规格或自动启动。执行时先处理全部删除，再补建缺失槽位；有空缺与多余槽位并存时容量可能先下降，不承诺保持可用容量。
@@ -278,6 +341,15 @@ vm:
 审阅 JSON 中的 `cloud`、`subscription_id`、`resource_group`、`pool`、`observed_count`、`desired_count`、`keep`、`create` 和 **`delete_highest_slot_first` 内每个 VM/磁盘/NIC 的完整 ID 与 unique ID**，然后记录其 `sha256`。计划不包含 secret 值、公钥或初始化正文，但资源标识和布局仍应按运维资料保管。
 
 `sha256` 是程序对规范化 manifest 内容生成的摘要，**不是直接对 JSON 文件运行 `sha256sum` 的结果**，也不是签名、凭据或自动授权。不要修改审阅后的计划；需要更改时重新生成、重新审阅。
+
+需要保存 dry-run 结果时，可显式使用：
+
+```bash
+./bin/azure-elastic-scheduler scale --config examples/pool.local.yaml \
+  --count 3 --dry-run --plan-out scale-preview.json
+```
+
+不指定 `--plan-out` 则仅输出 JSON；显式目标文件已存在时拒绝覆盖。普通规划（没有 `--dry-run`）仍需要 `--plan-out`，真正应用使用 `--apply-plan`；两者不能同时指定。dry-run 不为未来真实应用自动确认删除，也不初始化恢复日志。
 
 ### B. 应用已审阅的计划
 
@@ -291,7 +363,7 @@ vm:
   --ack-no-drain --ack-single-writer
 ```
 
-- 所有 apply 都要求 `--yes --ack-single-writer`；`--ack-single-writer` 只确认你已在外部落实串行写入，**不会获取分布式锁**。
+- 所有**真实 apply**（未传 `--dry-run`）都要求 `--yes --ack-single-writer`；`--ack-single-writer` 只确认你已在外部落实串行写入，**不会获取分布式锁**。
 - 只有清单非空删除时，才额外要求 `--confirm-delete` 与 manifest `sha256` 精确一致，以及 `--ack-no-drain`。后者仅承认工具不负责 drain，**不会停止接单、等待任务或备份磁盘**。
 - apply 不接受 `--count`；`--pool` 仅用于显式选择与 manifest 完全一致的池，不能改写已审阅目标；认证可轮换，但实际资源身份和该计划涉及的目标/创建规格/材料必须通过重新校验。纯缩容计划不依赖无关创建文件。
 - 应用前会重新读取 Azure、重建计划并比较；资源身份、附着关系或配置漂移时停止，要求重新规划。每个变更步骤前还会重新检查相关资源。
@@ -302,7 +374,7 @@ vm:
 
 ### C. 本地锁、持久日志与中断恢复
 
-`--state-dir` 可指定本地状态目录；默认使用 `$XDG_STATE_HOME/azure-elastic-scheduler`，未设置时为 `~/.local/state/azure-elastic-scheduler`。本地日志的目录同步和锁已在 Linux 验证；其他操作系统须先确认文件系统持久化语义，不能跳过失败的同步检查。同资源范围的相关 CLI 进程必须使用同一个持久目录，容器应挂载持久卷。进度写入 stderr，结果 JSON 写入 stdout。
+`--state-dir` 可指定本地状态目录；默认使用 `$XDG_STATE_HOME/azure-elastic-scheduler`，未设置时为 `~/.local/state/azure-elastic-scheduler`。本地日志的目录同步和锁已在 Linux 验证；其他操作系统须先确认文件系统持久化语义，不能跳过失败的同步检查。同资源范围的相关 CLI 进程必须使用同一个持久目录，容器应挂载持久卷。进度使用 slog 写入 stderr，结果 JSON 写入 stdout；dry-run 不进入本工具锁/恢复 journal 的写入流程。
 
 该目录保存操作锁、审阅清单与逐步恢复日志；scale 每次变更前先持久记录。锁的作用域是 **cloud + subscription + resource group**：同一宿主、同一状态目录中，该范围内的所有本工具 mutation（包括单机 create/start/stop）都会串行化，不仅仅是一个池。它**不是跨宿主分布式锁**，也不能阻止 Portal、其他 SDK 程序或不同目录里的进程。
 
@@ -313,7 +385,7 @@ vm:
 3. 使用完整资源 ID、unique ID、附着关系、Azure Activity Log 和 `status` 逐项核实真实最终结果；只看 VM 数量不足以证明磁盘/NIC 清理状态。
 4. 由操作者明确完成必要的恢复/清理、确认没有在途动作或其他写者后，才能按实际状态处理 pending/lock 记录，再重新生成并审阅计划。**不要通过换 `--state-dir`、清空缓存或盲删锁文件绕过恢复保护。**
 
-阻断错误会指出具体恢复文件路径；`*.pending.json` 保留审阅清单/逐步结果，`*.lock` 记录进程与开始时间，成功完成的记录归档为 `*.completed.json`。进程号本身不能证明旧进程已退出，处理遗留锁前仍须核实。
+阻断日志提示检查所配置的 state-dir，不直接打印本地路径；该目录中的 `*.pending.json` 保留审阅清单/逐步结果，`*.lock` 记录进程与开始时间，成功完成的记录归档为 `*.completed.json`。进程号本身不能证明旧进程已退出，处理遗留锁前仍须核实。
 
 保留已完成与失败的审阅计划/日志供审计；生产建议显式选择不会被清理的持久 `--state-dir`，本地恢复目录不是备份系统。更详细的身份与竞态证明见 [设计文档](docs/design.md)。
 

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/config"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -83,10 +85,20 @@ func (s *Service) CreatePool(ctx context.Context, c config.Config, material conf
 	if c.VM.CustomDataFile != "" && material.CustomDataBase64 == "" {
 		return result, errors.New("configured custom data material is missing")
 	}
+	succeeded := false
+	finish := s.operation(ctx, "create-pool", c, "")
+	defer func() { finish(succeeded) }()
 	for slot := 1; slot <= c.PoolCount(); slot++ {
 		result.Instances = append(result.Instances, PoolSlotResult{Name: c.SlotName(slot), Outcome: "not_attempted"})
 	}
 	emit := func(slot PoolSlotResult) {
+		level := slog.LevelInfo
+		if slot.Outcome == "failed" {
+			level = slog.LevelWarn
+		}
+		target := c
+		target.VM.Name = slot.Name
+		s.progress(ctx, level, "create-pool", c, vmID(target), slot.Outcome)
 		if progress != nil {
 			progress(slot)
 		}
@@ -126,6 +138,8 @@ func (s *Service) CreatePool(ctx context.Context, c config.Config, material conf
 		emit(result.Instances[i])
 	}
 	result.summarize()
+	succeeded = true
+	s.progress(ctx, slog.LevelInfo, "create-pool", c, "", "summary", slog.Int("created", result.Created), slog.Int("existing", result.Existing))
 	return result, nil
 }
 
@@ -168,6 +182,9 @@ func (s *Service) PoolStatus(ctx context.Context, c config.Config) (PoolStatusRe
 	if err := c.ValidateScalePool(); err != nil {
 		return result, err
 	}
+	started := time.Now()
+	s.progress(ctx, slog.LevelDebug, "pool-status", c, "", "inventory_requested")
+	pageNumber := 0
 	pager := s.vms.NewListPager(c.Azure.ResourceGroup, nil)
 	seen := map[string]bool{}
 	var failures []error
@@ -179,6 +196,8 @@ func (s *Service) PoolStatus(ctx context.Context, c config.Config) (PoolStatusRe
 			failures = append(failures, e)
 			break
 		}
+		pageNumber++
+		s.progress(ctx, slog.LevelDebug, "pool-status", c, "", "inventory_page", slog.Int("page", pageNumber), slog.Int("records", len(page.Value)))
 		for _, vm := range page.Value {
 			if vm == nil || !poolOwned(vm.Tags, c.PoolName()) {
 				continue
@@ -246,6 +265,11 @@ func (s *Service) PoolStatus(ctx context.Context, c config.Config) (PoolStatusRe
 		result.Summary.Total = to.Ptr(len(result.Instances))
 	}
 	result.Partial = len(failures) > 0
+	level, stage := slog.LevelInfo, "inventory_complete"
+	if result.Partial {
+		level, stage = slog.LevelWarn, "inventory_partial"
+	}
+	s.progress(ctx, level, "pool-status", c, "", stage, slog.Bool("list_complete", result.ListComplete), slog.Int("known_total", result.Summary.KnownTotal), slog.Int("status_errors", result.Summary.StatusErrors), slog.Int64("duration_ms", time.Since(started).Milliseconds()))
 	return result, errors.Join(failures...)
 }
 func statusFromVM(id string, vm armcompute.VirtualMachine) Status {

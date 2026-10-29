@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/config"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -46,6 +48,7 @@ type Status struct {
 	InitStatus        string `json:"initialization_status"`
 }
 type Service struct {
+	logger       *slog.Logger
 	subscription string
 	cred         azcore.TokenCredential
 	options      *arm.ClientOptions
@@ -55,7 +58,7 @@ type Service struct {
 
 var _ Provider = (*Service)(nil)
 
-func New(subscription string, credential azcore.TokenCredential, options *arm.ClientOptions) (*Service, error) {
+func New(subscription string, credential azcore.TokenCredential, options *arm.ClientOptions, serviceOptions ...ServiceOption) (*Service, error) {
 	vms, err := armcompute.NewVirtualMachinesClient(subscription, credential, options)
 	if err != nil {
 		return nil, err
@@ -64,7 +67,13 @@ func New(subscription string, credential azcore.TokenCredential, options *arm.Cl
 	if err != nil {
 		return nil, err
 	}
-	return &Service{subscription: subscription, cred: credential, options: options, vms: vms, nics: nics}, nil
+	service := &Service{subscription: subscription, cred: credential, options: options, vms: vms, nics: nics, logger: discardLogger()}
+	for _, option := range serviceOptions {
+		if option != nil {
+			option(service)
+		}
+	}
+	return service, nil
 }
 func (s *Service) target(c config.Config) error {
 	if err := c.ValidateTarget(); err != nil {
@@ -102,6 +111,10 @@ func (s *Service) createVMWithRecorder(ctx context.Context, c config.Config, mat
 	if c.VM.CustomDataFile != "" && material.CustomDataBase64 == "" {
 		return result, errors.New("configured custom data material is missing")
 	}
+	succeeded := false
+	finish := s.operation(ctx, "create", c, result.VMID)
+	defer func() { finish(succeeded) }()
+	s.progress(ctx, slog.LevelDebug, "create", c, result.VMID, "preflight")
 	_, err := s.vms.Get(ctx, c.Azure.ResourceGroup, c.VM.Name, nil)
 	if err == nil {
 		return result, errors.New("VM already exists; create never updates or adopts an existing VM")
@@ -135,6 +148,8 @@ func (s *Service) createVMWithRecorder(ctx context.Context, c config.Config, mat
 			return result, errors.New("persist create recovery IDs before NIC mutation failed; stopped")
 		}
 	}
+	s.progress(ctx, slog.LevelInfo, "create", c, result.NICID, "nic_create_requested", slog.String("operation_id", result.OperationID))
+	nicStarted := time.Now()
 	nicPoller, err := s.nics.BeginCreateOrUpdate(ctx, c.Azure.ResourceGroup, nicName, BuildNIC(c, result.OperationID), nil)
 	if err != nil {
 		return result, safeError("create NIC (outcome may be uncertain)", err)
@@ -146,12 +161,15 @@ func (s *Service) createVMWithRecorder(ctx context.Context, c config.Config, mat
 	if nicResult.ID == nil || !strings.EqualFold(*nicResult.ID, result.NICID) {
 		return result, errors.New("NIC response ID mismatch; no VM was requested")
 	}
+	s.progress(ctx, slog.LevelInfo, "create", c, result.NICID, "nic_created", slog.String("operation_id", result.OperationID), slog.Int64("duration_ms", time.Since(nicStarted).Milliseconds()))
 	result.Stage = "nic_created_vm_create_requested"
 	if record != nil {
 		if err := record(result); err != nil {
 			return result, errors.New("persist create recovery IDs before VM mutation failed; NIC retained")
 		}
 	}
+	s.progress(ctx, slog.LevelInfo, "create", c, result.VMID, "vm_create_requested", slog.String("operation_id", result.OperationID))
+	vmStarted := time.Now()
 	vmPoller, err := s.vms.BeginCreateOrUpdate(ctx, c.Azure.ResourceGroup, c.VM.Name, BuildVM(c, material, result.NICID, result.OperationID), &armcompute.VirtualMachinesClientBeginCreateOrUpdateOptions{IfNoneMatch: to.Ptr("*")})
 	if err != nil {
 		return result, safeError("create VM (NIC retained; VM outcome may be uncertain)", err)
@@ -160,8 +178,10 @@ func (s *Service) createVMWithRecorder(ctx context.Context, c config.Config, mat
 	if err != nil {
 		return result, safeError("wait for VM (NIC and possible VM/disks retained)", err)
 	}
+	s.progress(ctx, slog.LevelInfo, "create", c, result.VMID, "vm_created", slog.String("operation_id", result.OperationID), slog.Int64("duration_ms", time.Since(vmStarted).Milliseconds()))
 	result.Stage = "arm_succeeded"
 	result.Recovery = ""
+	succeeded = true
 	return result, nil
 }
 
@@ -172,11 +192,16 @@ func (s *Service) Start(ctx context.Context, c config.Config) error {
 	if err := s.target(c); err != nil {
 		return err
 	}
+	succeeded := false
+	finish := s.operation(ctx, "start", c, vmID(c))
+	defer func() { finish(succeeded) }()
+	s.progress(ctx, slog.LevelInfo, "start", c, vmID(c), "start_requested")
 	poller, err := s.vms.BeginStart(ctx, c.Azure.ResourceGroup, c.VM.Name, nil)
 	if err != nil {
 		return safeError("start VM", err)
 	}
 	_, err = poller.PollUntilDone(ctx, nil)
+	succeeded = err == nil
 	return safeError("wait for VM start", err)
 }
 
@@ -189,19 +214,26 @@ func (s *Service) Stop(ctx context.Context, c config.Config, powerOff bool) erro
 	if err := s.target(c); err != nil {
 		return err
 	}
+	succeeded := false
+	finish := s.operation(ctx, "stop", c, vmID(c))
+	defer func() { finish(succeeded) }()
 	if powerOff {
+		s.progress(ctx, slog.LevelWarn, "stop", c, vmID(c), "poweroff_requested", slog.Bool("allocation_retained", true))
 		poller, err := s.vms.BeginPowerOff(ctx, c.Azure.ResourceGroup, c.VM.Name, nil)
 		if err != nil {
 			return safeError("power off VM", err)
 		}
 		_, err = poller.PollUntilDone(ctx, nil)
+		succeeded = err == nil
 		return safeError("wait for VM power off", err)
 	}
+	s.progress(ctx, slog.LevelInfo, "stop", c, vmID(c), "deallocate_requested")
 	poller, err := s.vms.BeginDeallocate(ctx, c.Azure.ResourceGroup, c.VM.Name, nil)
 	if err != nil {
 		return safeError("deallocate VM", err)
 	}
 	_, err = poller.PollUntilDone(ctx, nil)
+	succeeded = err == nil
 	return safeError("wait for VM deallocation", err)
 }
 func (s *Service) Status(ctx context.Context, c config.Config) (Status, error) {
@@ -212,6 +244,8 @@ func (s *Service) Status(ctx context.Context, c config.Config) (Status, error) {
 	if err := s.target(c); err != nil {
 		return result, err
 	}
+	started := time.Now()
+	s.progress(ctx, slog.LevelDebug, "status", c, vmID(c), "read_requested")
 	response, err := s.vms.Get(ctx, c.Azure.ResourceGroup, c.VM.Name, &armcompute.VirtualMachinesClientGetOptions{Expand: to.Ptr(armcompute.InstanceViewTypesInstanceView)})
 	if err != nil {
 		return result, safeError("get VM status", err)
@@ -228,6 +262,7 @@ func (s *Service) Status(ctx context.Context, c config.Config) (Status, error) {
 			}
 		}
 	}
+	s.progress(ctx, slog.LevelDebug, "status", c, vmID(c), "read_completed", slog.Int64("duration_ms", time.Since(started).Milliseconds()))
 	return result, nil
 }
 

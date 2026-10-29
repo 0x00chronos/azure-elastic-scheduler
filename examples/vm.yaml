@@ -1,6 +1,11 @@
 # 示例占位符不是可部署环境；先替换 UUID、资源 ID、区域与规格。
 # 建议复制为 vm.local.yaml（已在 .gitignore 中排除）。
 version: 1
+
+# 可选运行日志配置；CLI --log-level / --log-format 可逐项覆盖。
+logging:
+  level: info
+  format: text
 azure:
   subscription_id: "11111111-1111-1111-1111-111111111111"
   resource_group: "rg-elastic-workers"

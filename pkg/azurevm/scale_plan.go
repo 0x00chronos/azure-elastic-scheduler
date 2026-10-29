@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/config"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
@@ -27,6 +29,9 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 	if err := c.ValidateScalePool(); err != nil {
 		return empty, err
 	}
+	started := time.Now()
+	s.progress(ctx, slog.LevelInfo, "scale-plan", c, "", "inventory_requested", slog.Int("desired_count", c.PoolCount()))
+	pageNumber := 0
 	plan := ScalePlan{Version: 1, Cloud: c.Azure.Cloud, SubscriptionID: c.Azure.SubscriptionID, ResourceGroup: c.Azure.ResourceGroup, Pool: c.PoolName(), DesiredCount: c.PoolCount(), Keep: []VMIdentity{}, Create: []string{}, Delete: []DeleteTarget{}, Warnings: []string{
 		"IRREVERSIBLE DATA LOSS: selected VM OS/data disks and NICs will be permanently deleted; no backup or workload drain is performed.",
 		"Deletion order is highest numeric slot first. Existing retained slots are never resized or automatically started.",
@@ -41,6 +46,8 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 		if err != nil {
 			return empty, safeError("scale inventory incomplete", err)
 		}
+		pageNumber++
+		s.progress(ctx, slog.LevelDebug, "scale-plan", c, "", "inventory_page", slog.Int("page", pageNumber), slog.Int("records", len(page.Value)))
 		for _, vm := range page.Value {
 			if vm == nil {
 				return empty, errors.New("scale inventory contains a missing VM record")
@@ -105,6 +112,7 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 			return empty, errors.New("duplicate canonical slot in scale inventory")
 		}
 		present[identity.Slot] = true
+		s.progress(ctx, slog.LevelDebug, "scale-plan", c, identity.ID, "vm_identity_verified", slog.Int("slot", identity.Slot))
 		for _, ref := range scaleVMReferences(response.VirtualMachine) {
 			if ref == "" {
 				continue
@@ -123,6 +131,7 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 		if err != nil {
 			return empty, err
 		}
+		s.progress(ctx, slog.LevelDebug, "scale-plan", c, identity.ID, "deletion_assets_verified", slog.Int("disks", len(target.Disks)), slog.Int("nics", len(target.NICs)))
 		plan.Delete = append(plan.Delete, target)
 	}
 	// Explicitly check missing desired names: absence in a paginated snapshot is
@@ -147,6 +156,7 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 			return empty, err
 		}
 		if material.SSHPublicKey == "" {
+			s.progress(ctx, slog.LevelDebug, "scale-plan", c, "", "create_material_required", slog.Int("create_count", len(plan.Create)))
 			return empty, ErrScaleCreateMaterialRequired
 		}
 		if err := material.Validate(); err != nil {
@@ -174,6 +184,7 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 	if err := plan.Seal(); err != nil {
 		return empty, err
 	}
+	s.progress(ctx, slog.LevelInfo, "scale-plan", c, "", "plan_ready", slog.Int("keep_count", len(plan.Keep)), slog.Int("create_count", len(plan.Create)), slog.Int("delete_count", len(plan.Delete)), slog.String("plan_sha256", plan.Digest), slog.Int64("duration_ms", time.Since(started).Milliseconds()))
 	return plan, nil
 }
 

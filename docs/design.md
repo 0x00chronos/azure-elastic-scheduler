@@ -16,6 +16,7 @@
 - 可复用生命周期 Provider；CLI 是其中一个调用方。
 - 可选池配置、确定性槽位、按数量补齐缺失 VM、分页池成员查询与状态汇总。
 - 在线只读 scale 清单、强确认缩容、独占 VM/managed 磁盘/NIC 的精确身份校验、本地锁与持久恢复日志。
+- 标准 slog 分级运行日志与独立 stdout JSON；全命令统一 dry-run，但明确区分离线预览与在线只读验证。
 
 ### 未纳入
 
@@ -67,6 +68,49 @@ Azure Identity 使用官方 `azidentity`；ARM 调用使用官方 `armcompute` �
 | `stop --poweroff --yes` | 不要求、不读取 | 仅选 SP 时读取 | poweroff + 轮询 | 有 |
 
 因此运维系统可以只保留订阅/资源组/VM 名称与认证配置，仍能启停已有 VM；部署目录被移动或初始化脚本被清理不会阻止停机。`--yes` 是 CLI 的确认门；直接使用 Go Provider 的调用者必须自行实现授权、预算与确认策略。
+
+### 运行日志契约
+
+使用 Go 标准库 `log/slog`，不把 HTTP body 日志作为 debug 模式。可选 YAML：
+
+```yaml
+logging:
+  level: info
+  format: text
+```
+
+`level` 只支持 debug/info/warn/error，默认 info；`format` 只支持 text/json，默认 text。CLI `--log-level`、`--log-format` **分别按显式提供与否覆盖**对应 YAML 字段，未覆盖的字段保留 YAML 值，最后才使用默认值。日志配置仅控制输出，不改变资源规格或已审阅 scale 计划的执行意图。
+
+- stdout 是命令结果 JSON 通道；日志和进度不能污染它，自动化无需过滤混杂文本。
+- stderr 是运行日志通道；标准 slog text/JSON handler 输出 time、level、msg，并附带当时可用的 command、pool、VM/资源或 stage 等上下文。JSON 模式逐行一个日志事件。
+- 失败以非零退出码表达，并集中记录一次最终错误；最终诊断不打印环境变量名称和本地文件路径，恢复诊断指向“所配置状态目录”而不暴露路径；不在内部记录后又由 main 重复打印同一 `error:`。逐台诊断信息仍保留在结果 JSON 中，这与重复最终 stderr 日志不同。
+- debug 也不记录 secret/env 值、access token、SSH 公钥正文、custom data 正文或原始 SDK HTTP 请求/响应 body；必要错误经过已有脱敏/安全摘要路径。 CLI 在创建客户端前禁用 SDK 全局日志监听器，故意不响应 `AZURE_SDK_GO_LOGGING`，避免 SDK 原始 stderr 绕过安全日志；诊断使用 `--log-level debug`。可复用 Provider 的 `WithLogger` 不修改调用方 SDK 全局监听器，调用方需自行负责另外启用的 SDK 日志。
+- 运行日志不是事务恢复 journal。日志级别降低、stderr 丢失或日志采集故障不应被理解为可以略过真实 scale mutation 的持久恢复记录。
+
+### 统一 dry-run 的操作边界
+
+所有命令解析 `--dry-run`；只改变预览/执行路径，不绕过 YAML、目标和对应操作的安全校验。dry-run 不要求变更确认，但真实执行的 `--yes`、摘要确认、no-drain 与 single-writer 门完全保留。
+
+| 命令 | dry-run 路径 | Azure/认证 | 本工具本地产物 |
+| --- | --- | --- | --- |
+| `create` | 复用离线创建 plan，含本地材料校验 | 不构造用于获取 token 的凭据，不调用 ARM | 无默认文件 |
+| `start` | 目标校验 + planned start | 无；不要求 SP secret 值 | 无 |
+| `stop` | 目标校验 + planned deallocate；poweroff 显式选择 | 无；不读 SSH/init 或 SP secret 值 | 无 |
+| `scale --count N` | 在线库存/附属资源证明，输出 scale manifest | 所选凭据 + 只读 ARM 查询 | 默认无；显式 `--plan-out FILE` 才保存清单 |
+| `scale --apply-plan FILE` | 加载/校验清单与当前 Azure/config 漂移，不执行 | 所选凭据 + 只读 ARM 查询 | 只读取清单，不写锁/journal |
+| `validate` / `plan` | 原有离线逻辑的别名 | 无 | 无默认文件 |
+| `status` | 原有在线查询的别名 | 所选凭据 + 只读 ARM 查询 | 无默认文件 |
+
+输出形态保持兼容：create dry-run 严格复用离线 plan JSON；start/stop 添加明确 `dry_run` / `offline_no_azure_calls` 动作预览；scale 规划保留原 sealed `ScalePlan`，不追加摘要外的 dry-run 字段，运行日志标记 dry_run；apply dry-run 使用外层 `{dry_run: true, mode: online_read_only, manifest_matches: true, plan: <fresh plan>}` 包装，不修改其中的 plan。
+
+scale dry-run 无需 `--plan-out`，不得因缺少计划文件参数而拒绝在线预览；普通 scale 规划仍需显式保存清单，真实应用仍需已有清单。`--apply-plan FILE --dry-run` 不需要 `--yes`、`--confirm-delete`、`--ack-no-drain`、`--ack-single-writer`，因为不会进入执行器变更路径。
+
+所有 dry-run 必须在锁获取、state 目录初始化、pending 检查/更新及 journal 写入路径之前分流，不创建、修改或删除本工具状态文件，也不将预览当作恢复完成。已有 pending 记录必须原样保留。显式保存的 plan 文件或用户 shell 重定向文件是独立、授权的输出，不是恢复状态变更。
+
+只读是对 Azure 资源操作的限制，不等于整个认证链毫无本地副作用：SDK/Azure CLI 可能使用或更新本工具 state-dir 之外的 token 缓存。在线预览仍可能因权限、网络、资源漂移或证明不足失败。
+
+离线预览不检查云上存在性、权限或配额；在线预览是非原子观察，也不获取执行锁，不承诺稍后执行成功。任何 dry-run 都不证明 cloud-init 或业务 worker 已就绪；真实应用必须重新核验状态，并落实恢复阻断、单写者窗口和确认流程。
+
 
 ### 池配置与兼容性
 
@@ -175,7 +219,7 @@ OS 与数据盘分别指定 `size_gib`、`sku`。数据盘 LUN 必须唯一，�
 
 - `create` 只补齐缺失槽位，不因降低数量而删除。
 - `stop` 默认 deallocate，保留 VM、磁盘与 NIC，不是数据销毁。
-- `scale` 先在线只读规划，再单独应用已审阅 manifest；目标为 0–100。缩容删除多余 VM **及其经严格证明独占的 managed OS/数据磁盘、NIC**，是不可逆的破坏性操作。
+- `scale` 先在线只读规划，再单独应用已审阅 manifest；目标为 0–100。`--dry-run` 可只输出在线规划，或只复核保存计划，不执行变更。缩容删除多余 VM **及其经严格证明独占的 managed OS/数据磁盘、NIC**，是不可逆的破坏性操作。
 
 `scale` 不是自动调度循环。它不会决定业务需要多少 worker，也不等待业务 Ready、不 drain、不备份。操作者必须在外部完成这些动作，且确保独占的写入窗口。
 
@@ -215,7 +259,7 @@ OS 与数据盘分别指定 `size_gib`、`sku`。数据盘 LUN 必须唯一，�
 
 ### 6.4 应用门与执行顺序
 
-应用只接受已保存计划，不接受临时 count/pool 覆盖：
+真实应用只接受已保存计划，不接受临时目标覆盖。`--apply-plan --dry-run` 只做摘要/漂移复核，不进入下列确认、加锁和变更流程：
 
 ```text
 校验 manifest 版本/摘要 + 操作所需的目标/规格/材料
@@ -235,7 +279,7 @@ OS 与数据盘分别指定 `size_gib`、`sku`。数据盘 LUN 必须唯一，�
     → 保存结果；任何不确定失败停止后续变更，不自动回滚/resume
 ```
 
-所有 apply 要求外部单写者确认，即使只扩容。删除清单非空才额外要求精确摘要确认与 no-drain 确认。`--ack-no-drain` 表示接受工具没有排空能力，不等于已经排空；`--ack-single-writer` 表示操作者负责落实独占窗口，不会凭空获得分布式锁。
+所有真实 apply（非 dry-run）要求外部单写者确认，即使只扩容。删除清单非空才额外要求精确摘要确认与 no-drain 确认。`--ack-no-drain` 表示接受工具没有排空能力，不等于已经排空；`--ack-single-writer` 表示操作者负责落实独占窗口，不会凭空获得分布式锁。
 
 DELETE 的 SDK 自动重试被关闭；传输错误可能代表服务端已经接受删除，不可盲重放到同名替代资源。
 
@@ -243,7 +287,7 @@ DELETE 的 SDK 自动重试被关闭；传输错误可能代表服务端已经�
 
 ### 6.5 持久日志、本地锁与恢复责任
 
-CLI 状态默认在 `$XDG_STATE_HOME/azure-elastic-scheduler`，未设置时为 `~/.local/state/azure-elastic-scheduler`，可用 `--state-dir` 指定。容器必须持久挂载，相关 CLI 使用同一个目录。锁按 cloud/subscription/resource-group 作用域串行化同宿主、同目录的全部本工具 mutation，包含 legacy 单机创建/启停，并非只有同池 scale。锁不覆盖其他宿主、其他状态目录或外部程序。
+CLI 状态默认在 `$XDG_STATE_HOME/azure-elastic-scheduler`，未设置时为 `~/.local/state/azure-elastic-scheduler`，可用 `--state-dir` 指定。容器必须持久挂载，相关 CLI 使用同一个目录。锁按 cloud/subscription/resource-group 作用域串行化同宿主、同目录的全部本工具 mutation，包含 legacy 单机创建/启停，并非只有同池 scale。锁不覆盖其他宿主、其他状态目录或外部程序。dry-run 不获取该锁，不新建状态目录，不清除/更新 pending 记录；预览成功不会解除真实执行的阻断。
 
 `PlanScale` 只读生成 `ScalePlan`，`ExecuteScale` 接受该计划与 `ScaleApplyOptions`。每个 scale mutation 前必须先持久记录审阅 manifest 和 `ScaleResult` 的步骤状态。`ScaleResult` 包含 `plan_sha256`、`pool`、`complete`、`mutation_started`、`steps` 与可选 `recovery`；每步有 action、完整 resource ID、state、可选 error/CreateResult。扩容内部也在生成 operation/NIC ID 后、NIC PUT 前，以及 NIC 成功后/VM PUT 前持久记录精确恢复 ID。记录写入失败即停止，不能“日志写不了但继续删/建”。
 
@@ -251,7 +295,7 @@ API 的 `ScaleApplyOptions.Record` 由调用方实现，必须在返回前保证
 
 部分失败、超时、取消或崩溃后保留记录，本地阻止同作用域后续 mutation（包含 legacy create/start/stop）；status 与离线 plan 仍可诊断。没有自动 destructive retry/resume；先人工按原清单和每步状态查询 Azure 的最终结果、在途操作、稳定身份及附着关系，确认恢复方案后才处理 pending/lock。不能盲删锁、清缓存或换目录绕过。
 
-CLI 以作用域摘要命名 `.lock` / `.pending.json`，成功记录归档到 `.completed.json`；错误给出具体路径。恢复后保留/归档审计证据，再处理已核实无在途操作的遗留状态；不提供自动“清锁重试”命令。
+CLI 以作用域摘要命名 `.lock` / `.pending.json`，成功记录归档到 `.completed.json`；错误提示检查所配置状态目录，运行日志不直接打印路径。恢复后保留/归档审计证据，再处理已核实无在途操作的遗留状态；不提供自动“清锁重试”命令。
 
 即使 VM 已删除，磁盘/NIC 删除也可能失败，此时清理尚未完成，数据/费用可能仍存在。反之，删除 API 响应丢失时资源可能已消失，重试前也必须核实。计划摘要与日志是诊断依据，不是 Azure 原子事务，也不提供数据恢复。
 
@@ -318,7 +362,7 @@ ARM Succeeded ≠ PowerState/running ≠ cloud-init 完成 ≠ worker 可接任�
 
 ## 9. 安全默认值
 
-- CLI 所有变更操作要求 `--yes`，避免把查看配置误当执行。
+- CLI 所有真实变更操作要求 `--yes`，dry-run 无需确认但不会进入变更流程，避免把查看配置误当执行。
 - `stop` 默认释放分配；`--poweroff` 显式表示愿意保留分配。
 - 禁用密码登录，仅发送 SSH 公钥。
 - 不新建公网 IP、不开安全组、不自动增加网络暴露。
@@ -331,7 +375,7 @@ ARM Succeeded ≠ PowerState/running ≠ cloud-init 完成 ≠ worker 可接任�
 
 ## 10. 测试与落地验证
 
-本地应覆盖严格 YAML、操作级验证、身份选择、路径解析、数据大小/编码边界、磁盘 LUN、请求构造、已有资源防覆盖、无公网 IP、Detach、默认 deallocate 和模拟 ARM 轮询/错误。池模式还应覆盖 count 默认/覆盖/边界、稳定命名、用户标签上限、归属冲突零写入、已有槽位跳过、失败后 not_attempted、create 低 count 不删除、分页汇总、单台状态失败和分页失败部分结果。scale 应覆盖 0/100 边界、确定性保留/增删顺序、摘要变更、配置/材料漂移、所有权/稳定 UUID/引用漂移、shared/unmanaged/cross-scope 拒绝、确认门、VM 未 404 不删盘/NIC、脱离后再附着拒绝、持久化失败零后续变更、本地锁和崩溃后 pending 阻断。
+本地应覆盖严格 YAML、操作级验证、身份选择、路径解析、数据大小/编码边界、磁盘 LUN、请求构造、已有资源防覆盖、无公网 IP、Detach、默认 deallocate 和模拟 ARM 轮询/错误。日志需覆盖默认/配置/逐项 CLI 优先级、非法值拒绝、text/JSON 格式、stdout 无日志污染、最终错误只记录一次以及 debug 不泄露敏感正文。dry-run 需覆盖全命令分流、离线分支不获取凭据/不调用 API、在线分支无 PUT/POST/DELETE 资源变更、scale 无默认文件、显式 plan-out、apply 免确认但校验漂移，以及所有 state/pending/lock 文件保持不变。池模式还应覆盖 count 默认/覆盖/边界、稳定命名、用户标签上限、归属冲突零写入、已有槽位跳过、失败后 not_attempted、create 低 count 不删除、分页汇总、单台状态失败和分页失败部分结果。scale 应覆盖 0/100 边界、确定性保留/增删顺序、摘要变更、配置/材料漂移、所有权/稳定 UUID/引用漂移、shared/unmanaged/cross-scope 拒绝、确认门、VM 未 404 不删盘/NIC、脱离后再附着拒绝、持久化失败零后续变更、本地锁和崩溃后 pending 阻断。
 
 `make check` 执行格式、静态检查、race 单元测试与构建。CI 不包含 Azure 登录、真实 secret 或部署权限。**模拟测试通过不是 live integration 已通过。**
 
