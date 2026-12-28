@@ -23,6 +23,30 @@ make build
 ./bin/azure-elastic-scheduler --help
 ```
 
+### 下载 CI 构建产物
+
+进入 GitHub 仓库的 [Actions](https://github.com/0x00chronos/azure-elastic-scheduler/actions) → 对应成功的 CI run → Artifacts。
+测试通过后自动交叉构建并打包 Linux 和 macOS 的 amd64/arm64 四个版本（保留 30 天，需登录有仓库访问权限的 GitHub 账号）。每个 Artifact 包含一个带提交号和系统架构的 `tar.gz` 及对应 SHA256 校验文件；解压外层下载文件后：
+
+```bash
+# Linux；macOS 可用 shasum -a 256 -c 替代 sha256sum -c
+# 将文件名替换为下载的实际归档名（此处以 linux-amd64 为例）
+archive="azure-elastic-scheduler-<commit>-linux-amd64.tar.gz"
+sha256sum -c "$archive.sha256"
+tar -xzf "$archive"
+cd "${archive%.tar.gz}"
+./bin/azure-elastic-scheduler --help
+```
+
+压缩包自带 CLI、README、LICENSE、设计文档、集群/目标 YAML 示例、Master/Worker 初始化脚本及 BUILD_INFO（构建版本、提交、目标平台、Go 版本）；不打包用户本地配置、密钥、状态或日志。macOS 二进制是 CLI 而非签名的 App。GitHub Actions Artifacts 不是永久 GitHub Releases。
+
+本地可显式指定目标平台复现打包，默认使用当前 Go 目标平台：
+
+```bash
+make package TARGET_OS=linux TARGET_ARCH=amd64 VERSION=dev
+# 产物位于 dist/
+```
+
 ## 2. 集群配置（一个 YAML）
 
 复制 [examples/cluster.yaml](examples/cluster.yaml) 为 `examples/cluster.local.yaml`，将示例镜像、订阅、资源组、区域、已有子网、规格、IP、公钥改为真实环境。完整示例包含 Master/Worker 各自独立镜像、CPU、磁盘、用户、公钥及初始化材料。
