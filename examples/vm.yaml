@@ -38,7 +38,14 @@ vm:
     - lun: 0
       size_gib: 128
       sku: "StandardSSD_LRS"
+  # 初始化配置（三选一；其他两项不填）。默认使用 cloud-init 文件。
   custom_data_file: "cloud-init.yaml"
+  # init_script_file: "init.sh"
+  # init_script: |
+  #   #!/bin/sh
+  #   set -eu
+  #   install -d -m 0755 /var/lib/azure-elastic-scheduler
+  #   date -u +%FT%TZ > /var/lib/azure-elastic-scheduler/bootstrap-ready
 
 network:
   # 已有子网，同订阅；不会创建公网 IP 或打开 NSG 端口。

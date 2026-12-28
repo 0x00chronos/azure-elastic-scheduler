@@ -105,11 +105,8 @@ func (s *Service) createVMWithRecorder(ctx context.Context, c config.Config, mat
 	if err := c.ValidateCreate(); err != nil {
 		return result, err
 	}
-	if err := material.Validate(); err != nil {
+	if err := c.ValidateMaterial(material); err != nil {
 		return result, err
-	}
-	if c.VM.CustomDataFile != "" && material.CustomDataBase64 == "" {
-		return result, errors.New("configured custom data material is missing")
 	}
 	succeeded := false
 	finish := s.operation(ctx, "create", c, result.VMID)

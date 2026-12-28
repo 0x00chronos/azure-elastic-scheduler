@@ -159,11 +159,8 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 			s.progress(ctx, slog.LevelDebug, "scale-plan", c, "", "create_material_required", slog.Int("create_count", len(plan.Create)))
 			return empty, ErrScaleCreateMaterialRequired
 		}
-		if err := material.Validate(); err != nil {
+		if err := c.ValidateMaterial(material); err != nil {
 			return empty, err
-		}
-		if c.VM.CustomDataFile != "" && material.CustomDataBase64 == "" {
-			return empty, errors.New("configured custom data material is missing")
 		}
 		if err := s.checkImage(ctx, c); err != nil {
 			return empty, err

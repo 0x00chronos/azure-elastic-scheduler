@@ -145,9 +145,9 @@ OS 与数据盘分别指定 `size_gib`、`sku`。数据盘 LUN 必须唯一，�
 
 `create` 预检镜像元数据：操作系统必须为 Linux，状态必须为 generalized，指定 OS 磁盘容量必须不小于镜像要求。首版拒绝自带数据盘的镜像，以免 SDK/Azure 继承了未在 YAML 表达的磁盘与生命周期行为。图库要读取镜像定义和版本；权限须覆盖它们所在的资源组/资源。
 
-### 初始化文件
+### 初始化脚本
 
-文件按 YAML 所在目录解析，读取的是原始内容，最多 **65535 bytes**，再 Base64 编码一次。仅接受 `#cloud-config` 或 shebang 脚本。计划输出不包括脚本正文、公钥正文或 secret。
+`vm.custom_data_file`（向后兼容）、`vm.init_script_file` 与 `vm.init_script`（YAML 多行内联）最多选择一项，文件按 YAML 所在目录解析。读取原始内容，最多 **65535 bytes**，再 Base64 编码一次。仅接受 `#cloud-config` 或 shebang 脚本。计划输出不包括脚本正文、公钥正文或 secret；scale 的规格摘要绑定已解析内容而非来源字段，内容相同的旧配置摘要保持不变。已有 VM 不重跑脚本，只有创建缺失槽位时才需要初始化材料；直接使用 Go API 时校验内联脚本和 material 一致。
 
 这是 Azure `customData`，不是脚本远程执行服务。镜像内的 provisioning agent 必须能消费它；第一次启动执行行为受镜像与 cloud-init 版本控制。脚本应幂等且不能存储长效凭据。需要运行时 secret 时应使用单独受控的身份/secret 获取机制；首版不自动为 worker 配置该机制。
 

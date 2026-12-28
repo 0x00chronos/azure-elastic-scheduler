@@ -9,7 +9,7 @@
 ## 已支持
 
 - 明确选择 SP、用户 `az login` 或托管标识认证，失败不会偷偷切换身份。
-- YAML 定义订阅、区域、VM 规格、OS/数据磁盘大小与 SKU、自定义镜像、SSH 公钥与初始化文件。
+- YAML 定义订阅、区域、VM 规格、OS/数据磁盘大小与 SKU、自定义镜像、SSH 公钥，以及文件或内联的初始化脚本。
 - 使用已有资源组和子网；新建私有 NIC，**不创建公网 IP、不打开入站规则**。
 - `validate` / `plan` 离线检查；统一 `--dry-run` 预览操作；scale dry-run 在线只读核验，真实变更仍需原有确认。
 - 标准 `log/slog` 运行日志：可选级别与 text/JSON 格式，stderr 日志与 stdout 结果 JSON 分离。
@@ -83,11 +83,39 @@ cp "$HOME/.ssh/id_ed25519.pub" examples/id_ed25519.pub
 | `vm.data_disks[].lun` | 0–63，不可重复；数量还受 VM 型号限制 |
 | `vm.ssh_public_key_file` | 单个 RSA 或 Ed25519 OpenSSH 公钥，无 `authorized_keys` 选项 |
 | `vm.custom_data_file` | 可选；原始 `#cloud-config` 或 `#!` 脚本，最多 65535 字节；程序只 Base64 编码一次 |
+| `vm.init_script_file` | 可选；初始化文件路径，与 `custom_data_file` 等价 |
+| `vm.init_script` | 可选；YAML 多行原始 `#cloud-config` 或 `#!` 脚本，最多 65535 字节 |
 | `tags` | 单机最多 47 个、池模式最多 45 个用户标签；`aes-` 前缀保留给资源归属跟踪 |
 | `logging.level` | 可选：`debug`、`info`、`warn`、`error`；默认 `info` |
 | `logging.format` | 可选：`text`、`json`；默认 `text` |
 
 文件路径相对于 **YAML 文件所在目录** 解析，也支持绝对路径；不会展开 `~` 或 `${HOME}`。不要把 secret 写入初始化脚本、标签或 YAML。示例 cloud-init 只写入完成标记，不执行磁盘格式化或额外网络下载。
+
+### 初始化脚本
+
+以下三种方式任选一种（都不填表示不发送初始化数据）。已有 `custom_data_file` 配置无需修改；同时填写不同来源会在创建配置校验时报错。
+
+**方式 A：Shell 脚本文件**，将 `init.sh` 放在配置文件同目录，或填写绝对路径。
+
+```yaml
+vm:
+  # ... 保留其他 VM 配置
+  init_script_file: "init.sh"
+```
+
+**方式 B：直接写在 YAML 中**，保留第一行 shebang。
+
+```yaml
+vm:
+  # ... 保留其他 VM 配置
+  init_script: |
+    #!/bin/bash
+    set -euo pipefail
+    install -d -m 0755 /var/lib/azure-elastic-scheduler
+    date -u +%FT%TZ > /var/lib/azure-elastic-scheduler/bootstrap-ready
+```
+
+**方式 C：原有 cloud-init 文件**，例如 `custom_data_file: "cloud-init.yaml"`。两种新字段也接受原始 `#cloud-config` 内容；不接受预编码 Base64 或 URL。最多 65535 个原始字节（不是字符数），所有方式都使用 Azure OSProfile `customData`，在创建新 VM 时发送；镜像必须支持 cloud-init 或兼容的 provisioning agent。脚本仅随新建实例下发，不会在 `start`、`stop`、`status` 或已存在的池槽位上重跑。扩容时只下发到新增 VM；保存的 scale 计划绑定脚本内容哈希，改动后需重新生成计划。`plan` / `create --dry-run` 只输出 `initialization_configured`，不会执行或输出脚本正文。请将实际业务 Ready 与 ARM 创建完成分开判断（见第 8 节）。
 
 ### 日志设置与输出通道
 

@@ -116,7 +116,37 @@ type VM struct {
 	OSDisk           Disk       `yaml:"os_disk"`
 	DataDisks        []DataDisk `yaml:"data_disks,omitempty"`
 	CustomDataFile   string     `yaml:"custom_data_file,omitempty"`
+	// Initialization sources are create-only. Never serialize inline script text
+	// or its file path to plans or creation-spec JSON.
+	InitScriptFile string  `yaml:"init_script_file,omitempty" json:"-"`
+	InitScript     *string `yaml:"init_script,omitempty" json:"-"`
 }
+
+// InitializationConfigured reports whether a YAML initialization source was selected.
+func (vm VM) InitializationConfigured() bool {
+	return vm.CustomDataFile != "" || vm.InitScriptFile != "" || vm.InitScript != nil
+}
+
+func (vm VM) validateInitialization() error {
+	sources := 0
+	if vm.CustomDataFile != "" {
+		sources++
+	}
+	if vm.InitScriptFile != "" {
+		sources++
+	}
+	if vm.InitScript != nil {
+		sources++
+	}
+	if sources > 1 {
+		return errors.New("vm.custom_data_file, vm.init_script_file and vm.init_script are mutually exclusive")
+	}
+	if vm.InitScript != nil {
+		return validateRawCustomData([]byte(*vm.InitScript))
+	}
+	return nil
+}
+
 type Disk struct {
 	SizeGiB int32  `yaml:"size_gib"`
 	SKU     string `yaml:"sku"`
@@ -250,6 +280,9 @@ func (c Config) ValidateCreate() error {
 	if c.VM.SSHPublicKeyFile == "" {
 		return errors.New("vm.ssh_public_key_file is required")
 	}
+	if err := c.VM.validateInitialization(); err != nil {
+		return err
+	}
 	if !imageID.MatchString(c.VM.ImageID) {
 		return errors.New("vm.image_id must be a managed image or an explicit gallery image version ARM ID")
 	}
@@ -316,6 +349,9 @@ func (c Config) ResolvePath(path string) string {
 
 func (c Config) ReadMaterial() (Material, error) {
 	var m Material
+	if err := c.VM.validateInitialization(); err != nil {
+		return m, err
+	}
 	key, err := readBounded(c.ResolvePath(c.VM.SSHPublicKeyFile), 16*1024)
 	if err != nil {
 		return m, fmt.Errorf("read SSH public key: %w", err)
@@ -330,21 +366,56 @@ func (c Config) ReadMaterial() (Material, error) {
 		return m, errors.New("SSH public key must be RSA or Ed25519")
 	}
 	m.SSHPublicKey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(parsed)))
-	if c.VM.CustomDataFile == "" {
+	if !c.VM.InitializationConfigured() {
 		return m, nil
 	}
-	data, err := readBounded(c.ResolvePath(c.VM.CustomDataFile), MaxCustomDataBytes)
-	if err != nil {
-		return m, fmt.Errorf("read custom data: %w", err)
+	var data []byte
+	if c.VM.InitScript != nil {
+		data = []byte(*c.VM.InitScript)
+	} else {
+		path := c.VM.CustomDataFile
+		if c.VM.InitScriptFile != "" {
+			path = c.VM.InitScriptFile
+		}
+		data, err = readBounded(c.ResolvePath(path), MaxCustomDataBytes)
+		if err != nil {
+			return m, fmt.Errorf("read custom data: %w", err)
+		}
 	}
-	if len(data) == 0 {
-		return m, errors.New("custom data file must not be empty")
-	}
-	if !bytes.HasPrefix(data, []byte("#cloud-config")) && !bytes.HasPrefix(data, []byte("#!")) {
-		return m, errors.New("custom data must start with #cloud-config or a script shebang; supply raw text, not base64")
+	if err := validateRawCustomData(data); err != nil {
+		return m, err
 	}
 	m.CustomDataBase64 = base64.StdEncoding.EncodeToString(data)
 	return m, nil
+}
+
+func validateRawCustomData(data []byte) error {
+	if len(data) == 0 {
+		return errors.New("custom data must not be empty")
+	}
+	if len(data) > MaxCustomDataBytes {
+		return errors.New("custom data exceeds 65535 raw bytes")
+	}
+	if !bytes.HasPrefix(data, []byte("#cloud-config")) && !bytes.HasPrefix(data, []byte("#!")) {
+		return errors.New("custom data must start with #cloud-config or a script shebang; supply raw text, not base64")
+	}
+	return nil
+}
+
+// ValidateMaterial checks the creation payload supplied by a Go provider caller.
+// A configured inline script must match the material exactly. File content is
+// intentionally read once by ReadMaterial, not reopened at each VM creation.
+func (c Config) ValidateMaterial(m Material) error {
+	if err := m.Validate(); err != nil {
+		return err
+	}
+	if c.VM.InitializationConfigured() && m.CustomDataBase64 == "" {
+		return errors.New("configured custom data material is missing")
+	}
+	if c.VM.InitScript != nil && m.CustomDataBase64 != base64.StdEncoding.EncodeToString([]byte(*c.VM.InitScript)) {
+		return errors.New("inline initialization script does not match custom data material")
+	}
+	return nil
 }
 func readBounded(path string, max int64) ([]byte, error) {
 	f, err := os.Open(path)
