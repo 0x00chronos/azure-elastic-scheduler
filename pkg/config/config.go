@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,7 +28,10 @@ type Config struct {
 	VM      VM                `yaml:"vm"`
 	Network Network           `yaml:"network"`
 	Tags    map[string]string `yaml:"tags,omitempty"`
-	baseDir string
+	// Only the v2 cluster compiler sets these reserved ownership fields.
+	ClusterName string `yaml:"-" json:",omitempty"`
+	ClusterRole string `yaml:"-" json:",omitempty"`
+	baseDir     string
 }
 
 // Pool is opt-in. A nil pool preserves legacy single-VM behavior.
@@ -157,7 +161,8 @@ type DataDisk struct {
 	SKU     string `yaml:"sku"`
 }
 type Network struct {
-	SubnetID string `yaml:"subnet_id"`
+	SubnetID  string `yaml:"subnet_id"`
+	PrivateIP string `yaml:"private_ip,omitempty" json:",omitempty"`
 }
 
 // Material contains local create-only data, never included in plans or status.
@@ -235,6 +240,11 @@ func (c Config) ValidateTarget() error {
 	if c.Azure.Cloud != "public" && c.Azure.Cloud != "china" {
 		return errors.New("azure.cloud must be public or china")
 	}
+	if c.ClusterName != "" || c.ClusterRole != "" {
+		if !clusterName.MatchString(c.ClusterName) || (c.ClusterRole != "master" && c.ClusterRole != "workers") || c.Pool == nil || c.PoolName() != c.ClusterName+"-"+c.ClusterRole {
+			return errors.New("invalid reserved cluster role identity")
+		}
+	}
 	return c.Auth.Validate()
 }
 
@@ -292,6 +302,15 @@ func (c Config) ValidateCreate() error {
 	if !strings.EqualFold(strings.Split(c.Network.SubnetID, "/")[2], c.Azure.SubscriptionID) {
 		return errors.New("subnet must belong to azure.subscription_id")
 	}
+	if c.Network.PrivateIP != "" {
+		ip, err := netip.ParseAddr(c.Network.PrivateIP)
+		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+			return errors.New("network.private_ip must be a valid unicast IPv4 address")
+		}
+		if c.Pool != nil && c.PoolCount() > 1 {
+			return errors.New("one static private IP cannot be shared by multiple pool VMs")
+		}
+	}
 	if err := diskValid(c.VM.OSDisk.SizeGiB, c.VM.OSDisk.SKU, true); err != nil {
 		return fmt.Errorf("vm.os_disk: %w", err)
 	}
@@ -319,6 +338,9 @@ func (c Config) ValidateCreate() error {
 			return err
 		}
 		maxTags = 45
+		if c.ClusterName != "" {
+			maxTags = 43
+		}
 	}
 	if len(c.Tags) > maxTags {
 		return fmt.Errorf("at most %d user tags are supported in this mode", maxTags)
@@ -494,7 +516,7 @@ func validateNumericNodes(node *yaml.Node, path string, depth int, budget *int) 
 		return validateNumericNodes(node.Alias, path, depth+1, budget)
 	}
 	switch path {
-	case "version", "pool.count", "vm.os_disk.size_gib", "vm.data_disks[].size_gib", "vm.data_disks[].lun":
+	case "version", "pool.count", "vm.os_disk.size_gib", "vm.data_disks[].size_gib", "vm.data_disks[].lun", "workers.count", "master.vm.os_disk.size_gib", "master.vm.data_disks[].size_gib", "master.vm.data_disks[].lun", "workers.vm.os_disk.size_gib", "workers.vm.data_disks[].size_gib", "workers.vm.data_disks[].lun":
 		if node.Tag != "!!int" {
 			return fmt.Errorf("%s must be an integer, not a float/string/null", path)
 		}
@@ -516,7 +538,7 @@ func validateNumericNodes(node *yaml.Node, path string, depth int, budget *int) 
 	}
 	if node.Kind == yaml.SequenceNode {
 		next := path
-		if path == "vm.data_disks" {
+		if path == "vm.data_disks" || path == "master.vm.data_disks" || path == "workers.vm.data_disks" {
 			next += "[]"
 		}
 		for _, child := range node.Content {

@@ -122,6 +122,9 @@ func (s *Service) createVMWithRecorder(ctx context.Context, c config.Config, mat
 	if err := s.checkImage(ctx, c); err != nil {
 		return result, err
 	}
+	if err := s.checkStaticIP(ctx, c); err != nil {
+		return result, err
+	}
 	id := make([]byte, 16)
 	if _, err := rand.Read(id); err != nil {
 		return result, errors.New("generate secure operation ID failed")

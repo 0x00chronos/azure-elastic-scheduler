@@ -22,21 +22,30 @@ func tags(c config.Config, operation string) map[string]*string {
 		out["aes-pool"] = to.Ptr(c.PoolName())
 		out["aes-slot"] = to.Ptr(c.VM.Name)
 	}
+	if c.ClusterName != "" {
+		out["aes-cluster"] = to.Ptr(c.ClusterName)
+		out["aes-role"] = to.Ptr(c.ClusterRole)
+	}
 	return out
 }
 
 // BuildNIC builds a private-only NIC payload; callers validate configuration first.
 func BuildNIC(c config.Config, operation string) armnetwork.Interface {
+	ip := &armnetwork.InterfaceIPConfigurationPropertiesFormat{
+		PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
+		Subnet:                    &armnetwork.Subnet{ID: to.Ptr(c.Network.SubnetID)},
+		Primary:                   to.Ptr(true),
+	}
+	if c.Network.PrivateIP != "" {
+		ip.PrivateIPAllocationMethod = to.Ptr(armnetwork.IPAllocationMethodStatic)
+		ip.PrivateIPAddress = to.Ptr(c.Network.PrivateIP)
+	}
 	return armnetwork.Interface{
 		Location: to.Ptr(c.Azure.Location), Tags: tags(c, operation),
 		Properties: &armnetwork.InterfacePropertiesFormat{
 			IPConfigurations: []*armnetwork.InterfaceIPConfiguration{{
-				Name: to.Ptr("ipconfig1"),
-				Properties: &armnetwork.InterfaceIPConfigurationPropertiesFormat{
-					PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
-					Subnet:                    &armnetwork.Subnet{ID: to.Ptr(c.Network.SubnetID)},
-					Primary:                   to.Ptr(true),
-				},
+				Name:       to.Ptr("ipconfig1"),
+				Properties: ip,
 			}},
 		},
 	}

@@ -45,6 +45,8 @@ type VMIdentity struct {
 	UniqueID  string `json:"unique_id"`
 	Operation string `json:"operation"`
 	Slot      int    `json:"slot"`
+	Cluster   string `json:"cluster,omitempty"`
+	Role      string `json:"role,omitempty"`
 }
 type AssetIdentity struct {
 	Kind     string `json:"kind"`

@@ -111,7 +111,7 @@ func (s *Service) CreatePool(ctx context.Context, c config.Config, material conf
 		target := slotConfig(c, i+1)
 		response, err := s.vms.Get(ctx, c.Azure.ResourceGroup, target.VM.Name, nil)
 		if err == nil {
-			if !poolOwned(response.Tags, c.PoolName()) || stringValue(response.Tags["aes-slot"]) != target.VM.Name {
+			if !poolOwned(response.Tags, c.PoolName()) || !clusterTagsMatch(c, response.Tags) || stringValue(response.Tags["aes-slot"]) != target.VM.Name {
 				return fail(i, fmt.Errorf("pool ownership conflict at %s; refusing adoption or overwrite", target.VM.Name))
 			}
 			result.Instances[i].Outcome = "existing_not_modified"
@@ -169,6 +169,15 @@ func poolOwned(tags map[string]*string, pool string) bool {
 	return stringValue(tags["aes-managed-by"]) == "azure-elastic-scheduler" && stringValue(tags["aes-pool"]) == pool
 }
 
+func clusterTagsMatch(c config.Config, tags map[string]*string) bool {
+	if c.ClusterName != "" {
+		return stringValue(tags["aes-cluster"]) == c.ClusterName && stringValue(tags["aes-role"]) == c.ClusterRole
+	}
+	_, hasCluster := tags["aes-cluster"]
+	_, hasRole := tags["aes-role"]
+	return !hasCluster && !hasRole
+}
+
 // PoolStatus inventories ALL matching VM resources in the configured RG, not
 // just the current desired slots. ARM/running counts are not worker readiness.
 func (s *Service) PoolStatus(ctx context.Context, c config.Config) (PoolStatusResult, error) {
@@ -197,6 +206,12 @@ func (s *Service) PoolStatus(ctx context.Context, c config.Config) (PoolStatusRe
 		s.progress(ctx, slog.LevelDebug, "pool-status", c, "", "inventory_page", slog.Int("page", pageNumber), slog.Int("records", len(page.Value)))
 		for _, vm := range page.Value {
 			if vm == nil || !poolOwned(vm.Tags, c.PoolName()) {
+				continue
+			}
+			if !clusterTagsMatch(c, vm.Tags) {
+				e := errors.New("pool member has a conflicting cluster role; inventory incomplete")
+				result.Errors = append(result.Errors, e.Error())
+				failures = append(failures, e)
 				continue
 			}
 			name, id := stringValue(vm.Name), stringValue(vm.ID)
@@ -235,7 +250,7 @@ func (s *Service) PoolStatus(ctx context.Context, c config.Config) (PoolStatusRe
 			response, getErr := s.vms.Get(ctx, c.Azure.ResourceGroup, instance.Name, &armcompute.VirtualMachinesClientGetOptions{Expand: to.Ptr(armcompute.InstanceViewTypesInstanceView)})
 			if getErr != nil {
 				err = safeError("get pool VM status "+instance.Name, getErr)
-			} else if !poolOwned(response.Tags, c.PoolName()) {
+			} else if !poolOwned(response.Tags, c.PoolName()) || !clusterTagsMatch(c, response.Tags) {
 				err = errors.New("VM ownership changed since inventory; status not trusted")
 			} else {
 				instance.Status = statusFromVM(instance.VMID, response.VirtualMachine)

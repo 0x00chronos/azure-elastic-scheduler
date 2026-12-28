@@ -1,0 +1,9 @@
+# 精简目标：仅执行 status / destroy，不需要镜像、公钥、脚本或 Worker 数量。
+version: 2
+name: spark-dev
+azure:
+  cloud: public
+  subscription_id: "11111111-1111-1111-1111-111111111111"
+  resource_group: rg-elastic-workers
+auth:
+  type: azure_cli

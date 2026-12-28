@@ -63,11 +63,12 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 			_, canonical := scaleSlot(c.PoolName(), name)
 			_, caseInsensitiveCollision := scaleSlot(c.PoolName(), strings.ToLower(name))
 			poolClaim := stringValue(ownerTags["aes-pool"]) == c.PoolName()
+			clusterClaim := c.ClusterName != "" && stringValue(ownerTags["aes-cluster"]) == c.ClusterName && stringValue(ownerTags["aes-role"]) == c.ClusterRole
 			unclassifiedToolPrefix := stringValue(ownerTags["aes-managed-by"]) == "azure-elastic-scheduler" && stringValue(ownerTags["aes-pool"]) == "" && strings.HasPrefix(strings.ToLower(name), c.PoolName()+"-")
-			if !caseInsensitiveCollision && !poolClaim && !unclassifiedToolPrefix {
+			if !caseInsensitiveCollision && !poolClaim && !unclassifiedToolPrefix && !clusterClaim {
 				continue
 			}
-			if tagsErr != nil || !canonical || !poolOwned(ownerTags, c.PoolName()) || stringValue(ownerTags["aes-slot"]) != name || stringValue(ownerTags["aes-vm"]) != name || !scaleOperationID.MatchString(stringValue(ownerTags["aes-operation"])) {
+			if tagsErr != nil || !canonical || !poolOwned(ownerTags, c.PoolName()) || !clusterTagsMatch(c, ownerTags) || stringValue(ownerTags["aes-slot"]) != name || stringValue(ownerTags["aes-vm"]) != name || !scaleOperationID.MatchString(stringValue(ownerTags["aes-operation"])) {
 				return empty, errors.New("scale inventory contains a noncanonical slot or ownership conflict; no resources were changed")
 			}
 			key := strings.ToLower(id)
@@ -165,9 +166,12 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 		if err := s.checkImage(ctx, c); err != nil {
 			return empty, err
 		}
+		if err := s.checkStaticIP(ctx, c); err != nil {
+			return empty, err
+		}
 	} else {
 		count := c.PoolCount()
-		digestConfig = config.Config{Version: c.Version, Azure: config.Azure{Cloud: c.Azure.Cloud, SubscriptionID: c.Azure.SubscriptionID, ResourceGroup: c.Azure.ResourceGroup}, Pool: &config.Pool{Name: c.PoolName(), Count: &count}, VM: config.VM{Name: c.PoolName()}}
+		digestConfig = config.Config{Version: c.Version, Azure: config.Azure{Cloud: c.Azure.Cloud, SubscriptionID: c.Azure.SubscriptionID, ResourceGroup: c.Azure.ResourceGroup}, Pool: &config.Pool{Name: c.PoolName(), Count: &count}, VM: config.VM{Name: c.PoolName()}, ClusterName: c.ClusterName, ClusterRole: c.ClusterRole}
 		digestMaterial = config.Material{}
 	}
 	spec, err := ConfigSpecDigest(digestConfig, digestMaterial)
@@ -210,10 +214,10 @@ func listedVMUniqueID(vm armcompute.VirtualMachine) string {
 }
 func scaleVMIdentity(c config.Config, vm armcompute.VirtualMachine) (VMIdentity, error) {
 	ownerTags, tagsErr := normalizedScaleTags(vm.Tags)
-	result := VMIdentity{Name: stringValue(vm.Name), ID: stringValue(vm.ID), UniqueID: listedVMUniqueID(vm), Operation: stringValue(ownerTags["aes-operation"])}
+	result := VMIdentity{Name: stringValue(vm.Name), ID: stringValue(vm.ID), UniqueID: listedVMUniqueID(vm), Operation: stringValue(ownerTags["aes-operation"]), Cluster: c.ClusterName, Role: c.ClusterRole}
 	slot, canonical := scaleSlot(c.PoolName(), result.Name)
 	result.Slot = slot
-	if tagsErr != nil || !canonical || !strings.EqualFold(result.ID, scaleResourceID(c, "Microsoft.Compute", "virtualMachines", result.Name)) || !scaleUniqueID.MatchString(result.UniqueID) || !scaleOperationID.MatchString(result.Operation) || !poolOwned(ownerTags, c.PoolName()) || stringValue(ownerTags["aes-slot"]) != result.Name || stringValue(ownerTags["aes-vm"]) != result.Name {
+	if tagsErr != nil || !canonical || !strings.EqualFold(result.ID, scaleResourceID(c, "Microsoft.Compute", "virtualMachines", result.Name)) || !scaleUniqueID.MatchString(result.UniqueID) || !scaleOperationID.MatchString(result.Operation) || !poolOwned(ownerTags, c.PoolName()) || !clusterTagsMatch(c, ownerTags) || stringValue(ownerTags["aes-slot"]) != result.Name || stringValue(ownerTags["aes-vm"]) != result.Name {
 		return VMIdentity{}, errors.New("scale VM identity is incomplete, replaced, noncanonical or not exclusively owned by this pool")
 	}
 	return result, nil
@@ -357,6 +361,14 @@ func reservedAssetTagsMatch(tags map[string]*string, target DeleteTarget, requir
 	tags = normalized
 	pool := strings.TrimSuffix(target.VM.Name, fmt.Sprintf("-%03d", target.VM.Slot))
 	want := map[string]string{"aes-managed-by": "azure-elastic-scheduler", "aes-pool": pool, "aes-slot": target.VM.Name, "aes-vm": target.VM.Name, "aes-operation": target.VM.Operation}
+	if target.VM.Cluster != "" {
+		want["aes-cluster"] = target.VM.Cluster
+		want["aes-role"] = target.VM.Role
+	} else if _, ok := tags["aes-cluster"]; ok {
+		return false
+	} else if _, ok := tags["aes-role"]; ok {
+		return false
+	}
 	for key, expected := range want {
 		value, present := tags[key]
 		if require && (!present || value == nil) {

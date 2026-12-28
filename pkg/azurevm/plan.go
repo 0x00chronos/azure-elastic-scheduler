@@ -19,6 +19,7 @@ type Plan struct {
 	ImageID                  string        `json:"image_id"`
 	SubnetID                 string        `json:"subnet_id"`
 	PublicIP                 bool          `json:"public_ip"`
+	PrivateIP                string        `json:"private_ip,omitempty"`
 	OSDisk                   PlannedDisk   `json:"os_disk"`
 	DataDisks                []PlannedDisk `json:"data_disks"`
 	InitializationConfigured bool          `json:"initialization_configured"`
@@ -41,7 +42,7 @@ func BuildPlan(c config.Config) Plan {
 		Mode: "offline_no_azure_calls", Cloud: c.Azure.Cloud, SubscriptionID: c.Azure.SubscriptionID, ResourceGroup: c.Azure.ResourceGroup, Location: c.Azure.Location,
 		Authentication: c.Auth.Type, VMName: c.VM.Name, VMSize: c.VM.Size, ImageID: c.VM.ImageID, SubnetID: c.Network.SubnetID, PublicIP: false,
 		OSDisk: PlannedDisk{SizeGiB: c.VM.OSDisk.SizeGiB, SKU: c.VM.OSDisk.SKU}, DataDisks: disks,
-		InitializationConfigured: c.VM.InitializationConfigured(), DiskDeleteOption: "Detach",
+		InitializationConfigured: c.VM.InitializationConfigured(), PrivateIP: c.Network.PrivateIP, DiskDeleteOption: "Detach",
 		Warnings: []string{"Offline only: quota, region/SKU/image compatibility, image metadata, subnet access and RBAC are not checked.", "Create allocates billable resources; no public IP is created.", "ARM success does not establish cloud-init or workload readiness.", "Failed or canceled creates retain potentially created resources; inspect ownership before manual cleanup."},
 	}
 	if c.Pool != nil {

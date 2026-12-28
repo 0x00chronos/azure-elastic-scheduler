@@ -56,3 +56,5 @@ scale-plan*.json
 *.completed.json
 .aes-state/
 scale-state/
+# Cluster destruction manifests
+destroy-plan*.json
