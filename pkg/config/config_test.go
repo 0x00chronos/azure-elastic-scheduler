@@ -192,3 +192,27 @@ func TestSSHRejectPrivateMultipleAndOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestEphemeralOSDiskValidation(t *testing.T) {
+	for _, tc := range []struct {
+		d  Disk
+		ok bool
+	}{
+		{Disk{SizeGiB: 64, Ephemeral: true}, true},
+		{Disk{SizeGiB: 64, Ephemeral: true, Placement: "CacheDisk"}, true},
+		{Disk{SizeGiB: 64, Ephemeral: true, Placement: "ResourceDisk"}, true},
+		{Disk{SizeGiB: 64, Ephemeral: true, Placement: "NvmeDisk", SKU: "Premium_LRS"}, true},
+		{Disk{SizeGiB: 64, SKU: "Premium_LRS", Placement: "ResourceDisk"}, false},
+		{Disk{SizeGiB: 64, Ephemeral: true, Placement: "invalid"}, false},
+		{Disk{SizeGiB: 2049, Ephemeral: true}, false},
+		{Disk{SizeGiB: 0, Ephemeral: true}, false},
+		{Disk{SizeGiB: 64, SKU: "invalid", Ephemeral: true}, false},
+		{Disk{SizeGiB: 64}, false},
+	} {
+		c := validConfig()
+		c.VM.OSDisk = tc.d
+		if err := c.ValidateCreate(); (err == nil) != tc.ok {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+}

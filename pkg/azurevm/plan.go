@@ -27,9 +27,11 @@ type Plan struct {
 	Warnings                 []string      `json:"warnings"`
 }
 type PlannedDisk struct {
-	LUN     *int32 `json:"lun,omitempty"`
-	SizeGiB int32  `json:"size_gib"`
-	SKU     string `json:"sku"`
+	LUN       *int32 `json:"lun,omitempty"`
+	SizeGiB   int32  `json:"size_gib"`
+	SKU       string `json:"sku,omitempty"`
+	Ephemeral bool   `json:"ephemeral,omitempty"`
+	Placement string `json:"placement,omitempty"`
 }
 
 func BuildPlan(c config.Config) Plan {
@@ -41,9 +43,12 @@ func BuildPlan(c config.Config) Plan {
 	plan := Plan{
 		Mode: "offline_no_azure_calls", Cloud: c.Azure.Cloud, SubscriptionID: c.Azure.SubscriptionID, ResourceGroup: c.Azure.ResourceGroup, Location: c.Azure.Location,
 		Authentication: c.Auth.Type, VMName: c.VM.Name, VMSize: c.VM.Size, ImageID: c.VM.ImageID, SubnetID: c.Network.SubnetID, PublicIP: false,
-		OSDisk: PlannedDisk{SizeGiB: c.VM.OSDisk.SizeGiB, SKU: c.VM.OSDisk.SKU}, DataDisks: disks,
+		OSDisk: PlannedDisk{SizeGiB: c.VM.OSDisk.SizeGiB, SKU: c.VM.OSDisk.SKU, Ephemeral: c.VM.OSDisk.Ephemeral, Placement: c.VM.OSDisk.Placement}, DataDisks: disks,
 		InitializationConfigured: c.VM.InitializationConfigured(), PrivateIP: c.Network.PrivateIP, DiskDeleteOption: "Detach",
 		Warnings: []string{"Offline only: quota, region/SKU/image compatibility, image metadata, subnet access and RBAC are not checked.", "Create allocates billable resources; no public IP is created.", "ARM success does not establish cloud-init or workload readiness.", "Failed or canceled creates retain potentially created resources; inspect ownership before manual cleanup."},
+	}
+	if c.VM.OSDisk.Ephemeral {
+		plan.Warnings = append(plan.Warnings, "Ephemeral OS disk is local and nonpersistent; VM deletion destroys it. Detach applies only to managed data disks. VM SKU and local capacity are checked online.")
 	}
 	if c.Pool != nil {
 		plan.Pool = c.PoolName()

@@ -122,6 +122,9 @@ func (s *Service) createVMWithRecorder(ctx context.Context, c config.Config, mat
 	if err := s.checkImage(ctx, c); err != nil {
 		return result, err
 	}
+	if err := s.checkEphemeralSKU(ctx, c); err != nil {
+		return result, err
+	}
 	if err := s.checkStaticIP(ctx, c); err != nil {
 		return result, err
 	}

@@ -166,6 +166,9 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 		if err := s.checkImage(ctx, c); err != nil {
 			return empty, err
 		}
+		if err := s.checkEphemeralSKU(ctx, c); err != nil {
+			return empty, err
+		}
 		if err := s.checkStaticIP(ctx, c); err != nil {
 			return empty, err
 		}
@@ -271,10 +274,29 @@ func (s *Service) inspectDeletionTarget(ctx context.Context, c config.Config, vm
 	}
 	storage, network := vm.Properties.StorageProfile, vm.Properties.NetworkProfile
 	osdisk := storage.OSDisk
-	if osdisk == nil || osdisk.ManagedDisk == nil || osdisk.OSType == nil || *osdisk.OSType != armcompute.OperatingSystemTypesLinux || osdisk.CreateOption == nil || *osdisk.CreateOption != armcompute.DiskCreateOptionTypesFromImage || osdisk.DeleteOption == nil || *osdisk.DeleteOption != armcompute.DiskDeleteOptionTypesDetach || osdisk.DiffDiskSettings != nil || osdisk.Vhd != nil {
-		return DeleteTarget{}, errors.New("cleanup requires a managed Linux OS disk with explicit Detach; ephemeral/unmanaged or ambiguous storage is refused")
+	if osdisk == nil || osdisk.OSType == nil || *osdisk.OSType != armcompute.OperatingSystemTypesLinux || osdisk.CreateOption == nil || *osdisk.CreateOption != armcompute.DiskCreateOptionTypesFromImage || osdisk.Vhd != nil {
+		return DeleteTarget{}, errors.New("cleanup requires a Linux OS disk created from image; ambiguous storage is refused")
 	}
-	refs := []AssetIdentity{{Kind: "os", Name: stringValue(osdisk.Name), ID: stringValue(osdisk.ManagedDisk.ID)}}
+	refs := []AssetIdentity{}
+	if osdisk.DiffDiskSettings != nil {
+		// Read actual Azure metadata, never infer ephemeral storage from YAML.
+		// A separate managed resource ID, unknown mode, or Detach semantics
+		// cannot be treated as a local-only disk.
+		diff := osdisk.DiffDiskSettings
+		if diff.Option == nil || *diff.Option != armcompute.DiffDiskOptionsLocal ||
+			(osdisk.ManagedDisk != nil && stringValue(osdisk.ManagedDisk.ID) != "") ||
+			(osdisk.DeleteOption != nil && *osdisk.DeleteOption != armcompute.DiskDeleteOptionTypesDelete) ||
+			stringValue(osdisk.Name) != resourceName(identity.Name, "os", identity.Operation) {
+			return DeleteTarget{}, errors.New("ambiguous ephemeral OS disk reference; refusing cleanup")
+		}
+		target.EphemeralOSDisk = true
+	} else {
+		if osdisk.ManagedDisk == nil || osdisk.DeleteOption == nil || *osdisk.DeleteOption != armcompute.DiskDeleteOptionTypesDetach {
+			return DeleteTarget{}, errors.New("managed OS disk cleanup requires explicit Detach")
+		}
+		refs = append(refs, AssetIdentity{Kind: "os", Name: stringValue(osdisk.Name), ID: stringValue(osdisk.ManagedDisk.ID)})
+	}
+	dataStart := len(refs)
 	luns := map[int32]bool{}
 	for _, disk := range storage.DataDisks {
 		if disk == nil || disk.Lun == nil || *disk.Lun < 0 || *disk.Lun > 63 || luns[*disk.Lun] || disk.ManagedDisk == nil || disk.CreateOption == nil || *disk.CreateOption != armcompute.DiskCreateOptionTypesEmpty || disk.DeleteOption == nil || *disk.DeleteOption != armcompute.DiskDeleteOptionTypesDetach || disk.Vhd != nil || disk.DetachOption != nil || (disk.ToBeDetached != nil && *disk.ToBeDetached) {
@@ -283,7 +305,7 @@ func (s *Service) inspectDeletionTarget(ctx context.Context, c config.Config, vm
 		luns[*disk.Lun] = true
 		refs = append(refs, AssetIdentity{Kind: fmt.Sprintf("data-%d", *disk.Lun), Name: stringValue(disk.Name), ID: stringValue(disk.ManagedDisk.ID)})
 	}
-	sort.Slice(refs[1:], func(i, j int) bool { return refs[1+i].Kind < refs[1+j].Kind })
+	sort.Slice(refs[dataStart:], func(i, j int) bool { return refs[dataStart+i].Kind < refs[dataStart+j].Kind })
 	disks, err := s.diskClient()
 	if err != nil {
 		return DeleteTarget{}, errors.New("construct disk client failed")

@@ -152,8 +152,10 @@ func (vm VM) validateInitialization() error {
 }
 
 type Disk struct {
-	SizeGiB int32  `yaml:"size_gib"`
-	SKU     string `yaml:"sku"`
+	SizeGiB   int32  `yaml:"size_gib"`
+	SKU       string `yaml:"sku"`
+	Ephemeral bool   `yaml:"ephemeral,omitempty" json:",omitempty"`
+	Placement string `yaml:"placement,omitempty" json:",omitempty"`
 }
 type DataDisk struct {
 	LUN     int32  `yaml:"lun"`
@@ -311,7 +313,7 @@ func (c Config) ValidateCreate() error {
 			return errors.New("one static private IP cannot be shared by multiple pool VMs")
 		}
 	}
-	if err := diskValid(c.VM.OSDisk.SizeGiB, c.VM.OSDisk.SKU, true); err != nil {
+	if err := c.VM.OSDisk.validateOS(); err != nil {
 		return fmt.Errorf("vm.os_disk: %w", err)
 	}
 	seen := map[int32]bool{}
@@ -347,6 +349,26 @@ func (c Config) ValidateCreate() error {
 	}
 	return nil
 }
+func (d Disk) validateOS() error {
+	if !d.Ephemeral && d.Placement != "" {
+		return errors.New("placement requires ephemeral: true")
+	}
+	if d.Ephemeral {
+		if d.SizeGiB < 1 || d.SizeGiB > 2048 {
+			return errors.New("ephemeral size_gib must be 1-2048 and fit the selected VM local storage")
+		}
+		switch d.Placement {
+		case "", "CacheDisk", "ResourceDisk", "NvmeDisk":
+		default:
+			return errors.New("ephemeral placement must be CacheDisk, ResourceDisk, NvmeDisk or omitted (Azure default)")
+		}
+		if d.SKU == "" {
+			return nil
+		}
+	}
+	return diskValid(d.SizeGiB, d.SKU, true)
+}
+
 func diskValid(size int32, sku string, osDisk bool) error {
 	max := int32(32767)
 	if osDisk {
@@ -516,6 +538,10 @@ func validateNumericNodes(node *yaml.Node, path string, depth int, budget *int) 
 		return validateNumericNodes(node.Alias, path, depth+1, budget)
 	}
 	switch path {
+	case "vm.os_disk.ephemeral", "master.vm.os_disk.ephemeral", "workers.vm.os_disk.ephemeral":
+		if node.Tag != "!!bool" {
+			return fmt.Errorf("%s must be a YAML boolean", path)
+		}
 	case "version", "pool.count", "vm.os_disk.size_gib", "vm.data_disks[].size_gib", "vm.data_disks[].lun", "workers.count", "master.vm.os_disk.size_gib", "master.vm.data_disks[].size_gib", "master.vm.data_disks[].lun", "workers.vm.os_disk.size_gib", "workers.vm.data_disks[].size_gib", "workers.vm.data_disks[].lun":
 		if node.Tag != "!!int" {
 			return fmt.Errorf("%s must be an integer, not a float/string/null", path)

@@ -42,20 +42,20 @@ network:
 master:
   private_ip: "10.20.1.10" # 省略则自动分配
   vm:
-    size: Standard_D2s_v5
+    size: Standard_D4ds_v5
     admin_username: azureuser
     ssh_public_key_file: id_ed25519.pub
     image_id: "<generalized Linux image ARM ID>"
-    os_disk: {size_gib: 64, sku: Premium_LRS}
+    os_disk: {size_gib: 64, ephemeral: true, placement: ResourceDisk}
     init_script_file: master-init.sh
 workers:
   count: 3
   vm:
-    size: Standard_D8s_v5
+    size: Standard_D8ds_v5
     admin_username: azureuser
     ssh_public_key_file: id_ed25519.pub
     image_id: "<generalized Linux image ARM ID>"
-    os_disk: {size_gib: 64, sku: StandardSSD_LRS}
+    os_disk: {size_gib: 64, ephemeral: true, placement: ResourceDisk}
     data_disks:
       - {lun: 0, size_gib: 128, sku: Premium_LRS}
     init_script_file: worker-init.sh
@@ -66,6 +66,25 @@ workers:
 - Worker 一律动态 IP。工具不创建 VNet、子网、NSG、公网 IP 或网络入站规则。Azure 中国区可用 `cloud: china`。
 - `workers.count` 1–100，可由 `--workers N` 或 `--count N`（二选一）覆盖。总 VM 数量为 N+1。
 - VM 镜像必须是 generalized Linux Managed Image，或 Compute Gallery 的明确版本 ARM ID，不能用 `latest` 或 Marketplace URN；拒绝自带数据盘的镜像。磁盘支持 Standard_LRS、StandardSSD_LRS、Premium_LRS；OS 1–4095 GiB，数据盘 1–32767 GiB、LUN 0–63 不重复，实际规格以 Azure 为准。
+
+### 临时系统盘（Ephemeral OS Disk）
+
+示例中 Master 与 Worker 均启用临时系统盘，实际配置可分别设置：
+
+```yaml
+os_disk:
+  size_gib: 64
+  ephemeral: true
+  placement: ResourceDisk # CacheDisk / ResourceDisk / NvmeDisk；省略则由 Azure 决定
+```
+
+- 使用 Azure `diffDiskSettings.option=Local` + `caching=ReadOnly`，不创建可独立挂载的托管 OS 盘。临时 OS 盘上限 2048 GiB，且本地容量必须容纳镜像及配置的大小；安全类型等附加开销由 Azure 最终校验。支持的 VM 型号和容量以区域实际 SKU 为准。
+- 在线创建预检读取 `Microsoft.Compute/skus`，验证 `EphemeralOSDiskSupported` 与选定 placement 的容量；不支持时拒绝创建，不回退到普通系统盘。离线 `plan` 不访问 Azure。
+- 系统盘写入非持久化，不支持停止并解除分配再启动；重部署/重建可能丢失系统数据，任务结果应写入外部存储。独立 `data_disks` 仍为托管盘，集群 destroy 时同样删除。
+- 若需要普通托管系统盘，设为 `os_disk: {size_gib: 64, sku: Premium_LRS}`（不设置 `ephemeral` 或明确设为 false，不设置 placement）；已有未配置 ephemeral 的 YAML 保持原有语义。
+- 销毁以 Azure 返回的实际磁盘类型和附件为准，不依赖当前 YAML。清单标识 `ephemeral_os_disk: true`；随 VM 删除临时 OS 盘，不调用独立托管磁盘删除 API。若发现独立 OS 盘 ID 与临时类型冲突，则停止以避免误删。
+
+[Azure Ephemeral OS Disk 官方说明](https://learn.microsoft.com/azure/virtual-machines/ephemeral-os-disks) · [部署说明](https://learn.microsoft.com/azure/virtual-machines/ephemeral-os-disks-deploy)
 
 ### 初始化脚本
 
@@ -157,7 +176,7 @@ auth:
 
 ## 5. 权限与验证
 
-目标资源组需 VM、NIC、磁盘读写/删除权限，子网读取与 join，源镜像读取/使用。静态 IP 还需读取子网及虚拟网络 IP 可用性查询权限；实时分配仍以 Azure 为准。最小权限按实际作用域授权，不默认使用 Owner。程序只通过所选身份访问 Azure。所有正常 JSON 输出在 stdout；日志在 stderr，支持 `--log-level debug|info|warn|error`、`--log-format text|json`，不会输出凭据、SSH 公钥、初始化正文或 HTTP body。`--timeout` 是整个命令期限，默认 60m。
+目标资源组需 VM、NIC、磁盘读写/删除权限，子网读取与 join，源镜像读取/使用。临时 OS 盘还需订阅级 `Microsoft.Compute/skus/read`；静态 IP 还需读取子网及虚拟网络 IP 可用性查询权限；实时分配仍以 Azure 为准。最小权限按实际作用域授权，不默认使用 Owner。程序只通过所选身份访问 Azure。所有正常 JSON 输出在 stdout；日志在 stderr，支持 `--log-level debug|info|warn|error`、`--log-format text|json`，不会输出凭据、SSH 公钥、初始化正文或 HTTP body。`--timeout` 是整个命令期限，默认 60m。
 
 本仓库的测试使用本地验证与模拟 Azure SDK 传输；不代表真实 Spark 镜像运行、各区域配额/静态 IP 或 Azure 租户权限已验证。建议先用真实 TEST 环境创建 1 Master + 2 Worker、确认注册、提交并完成一项测试作业，再手动销毁并核对 VM/磁盘/NIC 全部不存在。
 

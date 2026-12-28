@@ -55,9 +55,10 @@ type AssetIdentity struct {
 	UniqueID string `json:"unique_id"`
 }
 type DeleteTarget struct {
-	VM    VMIdentity      `json:"vm"`
-	Disks []AssetIdentity `json:"disks"`
-	NICs  []AssetIdentity `json:"nics"`
+	VM              VMIdentity      `json:"vm"`
+	EphemeralOSDisk bool            `json:"ephemeral_os_disk,omitempty"`
+	Disks           []AssetIdentity `json:"disks"`
+	NICs            []AssetIdentity `json:"nics"`
 }
 
 func (p *ScalePlan) Seal() error {

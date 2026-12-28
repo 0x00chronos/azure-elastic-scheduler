@@ -74,18 +74,31 @@ func BuildVM(c config.Config, material config.Material, nicID, operation string)
 			DeleteOption: to.Ptr(armcompute.DiskDeleteOptionTypesDetach), Caching: to.Ptr(armcompute.CachingTypesNone),
 		})
 	}
+	osDisk := &armcompute.OSDisk{
+		Name: to.Ptr(resourceName(c.VM.Name, "os", operation)), OSType: to.Ptr(armcompute.OperatingSystemTypesLinux),
+		CreateOption: to.Ptr(armcompute.DiskCreateOptionTypesFromImage), DiskSizeGB: to.Ptr(c.VM.OSDisk.SizeGiB),
+		DeleteOption: to.Ptr(armcompute.DiskDeleteOptionTypesDetach), Caching: to.Ptr(armcompute.CachingTypesReadWrite),
+	}
+	if c.VM.OSDisk.SKU != "" {
+		osDisk.ManagedDisk = &armcompute.ManagedDiskParameters{StorageAccountType: to.Ptr(armcompute.StorageAccountTypes(c.VM.OSDisk.SKU))}
+	}
+	if c.VM.OSDisk.Ephemeral {
+		osDisk.DiffDiskSettings = &armcompute.DiffDiskSettings{Option: to.Ptr(armcompute.DiffDiskOptionsLocal)}
+		if c.VM.OSDisk.Placement != "" {
+			osDisk.DiffDiskSettings.Placement = to.Ptr(armcompute.DiffDiskPlacement(c.VM.OSDisk.Placement))
+		}
+		osDisk.Caching = to.Ptr(armcompute.CachingTypesReadOnly)
+		// An ephemeral OS disk has no independently detachable managed disk.
+		// Omit the delete option, as in Azure's ephemeral creation example.
+		osDisk.DeleteOption = nil
+	}
 	return armcompute.VirtualMachine{
 		Location: to.Ptr(c.Azure.Location), Tags: tags(c, operation),
 		Properties: &armcompute.VirtualMachineProperties{
 			HardwareProfile: &armcompute.HardwareProfile{VMSize: to.Ptr(armcompute.VirtualMachineSizeTypes(c.VM.Size))},
 			StorageProfile: &armcompute.StorageProfile{
 				ImageReference: &armcompute.ImageReference{ID: to.Ptr(c.VM.ImageID)},
-				OSDisk: &armcompute.OSDisk{
-					Name: to.Ptr(resourceName(c.VM.Name, "os", operation)), OSType: to.Ptr(armcompute.OperatingSystemTypesLinux),
-					CreateOption: to.Ptr(armcompute.DiskCreateOptionTypesFromImage), DiskSizeGB: to.Ptr(c.VM.OSDisk.SizeGiB),
-					ManagedDisk:  &armcompute.ManagedDiskParameters{StorageAccountType: to.Ptr(armcompute.StorageAccountTypes(c.VM.OSDisk.SKU))},
-					DeleteOption: to.Ptr(armcompute.DiskDeleteOptionTypesDetach), Caching: to.Ptr(armcompute.CachingTypesReadWrite),
-				}, DataDisks: disks,
+				OSDisk:         osDisk, DataDisks: disks,
 			},
 			OSProfile:      osProfile,
 			NetworkProfile: &armcompute.NetworkProfile{NetworkInterfaces: []*armcompute.NetworkInterfaceReference{{ID: to.Ptr(nicID), Properties: &armcompute.NetworkInterfaceReferenceProperties{Primary: to.Ptr(true), DeleteOption: to.Ptr(armcompute.DeleteOptionsDetach)}}}},
