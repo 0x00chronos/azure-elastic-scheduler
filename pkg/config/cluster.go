@@ -94,7 +94,7 @@ func (c Cluster) RoleConfig(master bool, count int) Config {
 }
 func (c Cluster) ValidateTarget() error {
 	if c.Version != 2 {
-		return errors.New("cluster config version must be 2; see examples/cluster.yaml")
+		return errors.New("cluster config version must be 2; see cluster.example.yaml")
 	}
 	if !clusterName.MatchString(c.Name) {
 		return errors.New("name must be 1-45 lowercase letters/digits/hyphens, start with a letter and end with a letter/digit")

@@ -300,3 +300,43 @@ func TestClusterMarketplaceImageDryRun(t *testing.T) {
 		t.Fatalf("bad platform image dry-run: %v %s", err, out)
 	}
 }
+
+// The single distributed template must stay valid for the documented local
+// layout, without using Azure or requiring a real private key or SAS.
+func TestStandardClusterTemplate(t *testing.T) {
+	dir := t.TempDir()
+	template, err := os.ReadFile("../../cluster.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "cluster.yaml")
+	write(t, path, template)
+	for _, sub := range []string{"conf/ssh", "conf/spark"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "conf/ssh/id_ed25519.pub"), ssh.MarshalAuthorizedKey(key))
+	sample, err := os.ReadFile("../../conf/spark.example/spark-defaults.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "conf/spark/spark-defaults.conf"), sample)
+	provider := newFakeCluster()
+	if _, err := callCluster(t, provider, "validate", "--config", path); err != nil {
+		t.Fatal(err)
+	}
+	out, err := callCluster(t, provider, "create", "--config", path, "--workers", "2", "--dry-run")
+	if err != nil || provider.factoryCalls != 0 || !strings.Contains(out, `"total_vms": 3`) ||
+		!strings.Contains(out, `"spark_runtime_setup": true`) {
+		t.Fatalf("template offline plan failed: %v %s", err, out)
+	}
+}

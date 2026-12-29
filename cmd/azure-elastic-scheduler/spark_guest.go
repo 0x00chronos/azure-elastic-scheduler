@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,11 +18,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/0x00chronos/azure-elastic-scheduler/internal/sparkbootstrap"
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/config"
 )
-
-//go:embed spark_install.sh
-var sparkInstall string
 
 type sparkNode struct {
 	Name  string `json:"name"`
@@ -222,7 +219,7 @@ func setupSpark(ctx context.Context, r guestRunner, nodes []sparkNode, in *confi
 			if previous != "" {
 				return errors.New("existing Spark runtime differs on " + n.Name + "; refusing overwrite")
 			}
-			script := "JAVA_URL=" + quote(in.JavaURL) + "\nSPARK_URL=" + quote(in.SparkURL) + "\nJAVA_SHA=" + quote(in.JavaSHA) + "\nSPARK_SHA=" + quote(in.SparkSHA) + "\nRUN_AS=" + quote(runAs) + "\n" + sparkInstall
+			script := "JAVA_URL=" + quote(in.JavaURL) + "\nSPARK_URL=" + quote(in.SparkURL) + "\nJAVA_SHA=" + quote(in.JavaSHA) + "\nSPARK_SHA=" + quote(in.SparkSHA) + "\nRUN_AS=" + quote(runAs) + "\n" + sparkbootstrap.InstallScript()
 			logger.InfoContext(ctx, "installing Spark runtime", "vm", n.Name)
 			if _, err = r.Run(ctx, n, "sudo -n /bin/bash -s", script); err != nil {
 				return fmt.Errorf("Spark installation failed on %s; inspect /var/log/spark-init.log", n.Name)

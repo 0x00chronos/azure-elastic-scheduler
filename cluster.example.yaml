@@ -1,0 +1,83 @@
+# 唯一标准模板：复制为 cluster.yaml 后填写实际参数，不要直接修改模板。
+version: 2
+name: spark-dev
+
+azure:
+  cloud: china                     # china / public
+  subscription_id: "11111111-1111-1111-1111-111111111111"
+  resource_group: rg-elastic-workers
+  location: chinaeast2
+
+auth:
+  type: managed_identity           # managed_identity / azure_cli / service_principal
+  # client_id: "33333333-3333-3333-3333-333333333333"   # 用户分配托管标识或 SP
+  # tenant_id: "22222222-2222-2222-2222-222222222222"   # SP
+  # client_secret_env: AZURE_CLIENT_SECRET             # SP：仅环境变量名
+
+network:
+  subnet_id: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-elastic-workers/providers/Microsoft.Network/virtualNetworks/vnet-compute/subnets/spark"
+
+master:
+  # private_ip: "10.20.1.10"       # 可选静态私网地址，省略则动态分配
+  vm: &vm_defaults
+    size: Standard_E8ds_v4
+    admin_username: azureuser
+    ssh_public_key_file: conf/ssh/id_ed25519.pub
+
+    # 官方镜像和自定义镜像二选一。建议验证并固定镜像版本。
+    image_reference:
+      publisher: debian
+      offer: debian-13
+      sku: 13-gen2
+      version: latest
+    # image_id: "/subscriptions/.../resourceGroups/.../providers/Microsoft.Compute/images/..."
+
+    os_disk:
+      size_gib: 64
+      ephemeral: true
+      placement: ResourceDisk     # ResourceDisk / CacheDisk / NvmeDisk
+      # 普通托管系统盘：ephemeral: false，移除 placement，填写 sku。
+      # sku: StandardSSD_LRS
+
+    # 可选独立托管数据盘（Spark 默认不需要）。
+    # data_disks:
+    #   - lun: 0
+    #     size_gib: 128
+    #     sku: Premium_LRS
+
+    # 只有纯 VM 模式才配置初始化脚本，并删除下方整个 spark 配置段。
+    # 初始化文件、内联 init_script、custom_data_file 三选一。
+    # init_script_file: conf/init/master.sh
+
+workers:
+  count: 3                         # CLI --workers N 可覆盖
+  vm:
+    <<: *vm_defaults               # 可覆盖 Master 的公共 VM 参数
+    size: Standard_E8ds_v4         # Worker 独立规格
+    # image_reference: {...}      # 如需不同镜像，替换完整 image_reference
+    # os_disk: {size_gib: 64, ephemeral: true, placement: ResourceDisk}
+    # data_disks: [...]
+    # init_script_file: conf/init/worker.sh
+
+spark:
+  # 一键模式：从 Blob 下载软件、校验、SCP 配置、启动并验证 Worker。
+  # 只填写 URL 环境变量名，不在 YAML 中保存 SAS 或 Key。
+  java_url_env: AES_JAVA_BLOB_URL
+  spark_url_env: AES_SPARK_BLOB_URL
+  java_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  spark_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  config_dir: conf/spark           # 本地 core-site.xml、hdfs-site.xml 等
+  ssh_private_key_file: conf/ssh/id_ed25519
+  # 新 VM 首次 SSH 信任，仅限受信私网；false 要求预先验证 host key。
+  trust_on_first_use: true
+  # root 安装及启动管理，默认 Spark 进程使用低权限 spark 账户。
+  # root Worker 会使提交的任务代码以 root 执行，仅完全受信场景才可设 true。
+  run_as_root: false
+
+logging:
+  level: info                      # debug / info / warn / error
+  format: text                     # text / json
+
+tags:
+  project: elastic-spark
+  environment: dev

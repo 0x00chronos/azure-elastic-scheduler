@@ -58,3 +58,17 @@ scale-plan*.json
 scale-state/
 # Cluster destruction manifests
 destroy-plan*.json
+
+# Local deployment configuration. Never edit the versioned template in place.
+/cluster*.yaml
+/cluster*.yml
+!/cluster.example.yaml
+/cluster*.yaml.*
+/cluster*.yml.*
+/conf/*
+!/conf/spark.example/
+!/conf/spark.example/**
+/spark-runtime-stage/
+/spark-conf/
+# Retired layout: ignore leftovers from older installations.
+/examples/
