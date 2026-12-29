@@ -43,6 +43,7 @@ fi
 test ! -e build-called
 
 printf 'local configuration\n' > cluster.yaml
+touch conf/.DS_Store
 if package package VERSION=missing-conf; then
   echo 'Expected template-only conf to fail' >&2; exit 1
 fi
@@ -50,6 +51,11 @@ test ! -e build-called
 
 mkdir -p conf/spark conf/ssh conf/init
 printf 'local Spark settings\n' > conf/spark/spark-defaults.conf
+touch conf/spark/.DS_Store conf/spark/._core-site.xml
+mkdir -p conf/spark/__MACOSX conf/init/.AppleDouble
+touch conf/spark/__MACOSX/junk conf/init/.AppleDouble/junk
+ln -s /not-a-real-file conf/spark/._link
+printf 'legitimate hidden config\n' > conf/init/.custom
 printf '<configuration/>\n' > conf/spark/core-site.xml
 printf 'synthetic key fixture\n' > conf/ssh/id_ed25519
 printf 'synthetic public key fixture\n' > conf/ssh/id_ed25519.pub
@@ -72,6 +78,15 @@ cmp conf/ssh/id_ed25519.pub "$dest/conf/ssh/id_ed25519.pub"
 cmp conf/init/custom.sh "$dest/conf/init/custom.sh"
 test -x "$dest/conf/init/custom.sh"
 test ! -e "$dest/cluster.example.yaml"
+test ! -e "$dest/conf/.DS_Store"
+test ! -e "$dest/conf/spark/.DS_Store"
+test ! -e "$dest/conf/spark/._core-site.xml"
+test ! -L "$dest/conf/spark/._link"
+test ! -e "$dest/conf/spark/__MACOSX"
+test ! -e "$dest/conf/init/.AppleDouble"
+cmp conf/init/.custom "$dest/conf/init/.custom"
+test -e conf/spark/.DS_Store
+test -L conf/spark/._link
 test ! -e "$dest/conf/spark.example"
 test ! -e "$dest/.env"
 test ! -e "$dest/.aes-state"
@@ -107,3 +122,35 @@ if package package VERSION=linked; then
 fi
 test ! -e build-called
 printf 'Package content and CI isolation tests passed.\n'
+
+# Publish creates local runtime archives before accessing Azure. Stub both
+# clients to ensure no network or upload is possible in this regression test.
+mkdir -p fake-bin runtime/java/bin runtime/spark/bin runtime/spark/sbin runtime/spark/jars runtime/spark/__MACOSX
+for path in runtime/java/bin/java runtime/spark/bin/spark-submit runtime/spark/sbin/start-master.sh runtime/spark/sbin/start-worker.sh; do
+  printf '#!/bin/bash\nexit 0\n' > "$path"
+  chmod 0755 "$path"
+done
+touch runtime/java/.DS_Store runtime/java/bin/._java runtime/spark/jars/.DS_Store runtime/spark/__MACOSX/junk
+printf 'regular jar fixture\n' > runtime/spark/jars/custom.jar
+printf 'legitimate hidden file\n' > runtime/spark/.custom
+for cli in az azcopy; do
+  printf '#!/bin/bash\nexit 1\n' > "fake-bin/$cli"
+  chmod 0755 "fake-bin/$cli"
+done
+if PATH="$tmp/fake-bin:$PATH" AZURE_STORAGE_KEY=synthetic-key bash scripts/upload-runtime.sh publish fakeaccount runtime runtime; then
+  echo 'Expected stubbed Azure operation to fail' >&2; exit 1
+fi
+mkdir extracted-runtime
+for archive in runtime/artifacts/*/*.tar.gz; do
+  tar -xzf "$archive" -C extracted-runtime
+done
+test -x extracted-runtime/java/bin/java
+test -x extracted-runtime/spark/bin/spark-submit
+cmp runtime/spark/jars/custom.jar extracted-runtime/spark/jars/custom.jar
+cmp runtime/spark/.custom extracted-runtime/spark/.custom
+test ! -e extracted-runtime/java/.DS_Store
+test ! -e extracted-runtime/java/bin/._java
+test ! -e extracted-runtime/spark/jars/.DS_Store
+test ! -e extracted-runtime/spark/__MACOSX
+test -e runtime/java/.DS_Store
+printf 'Runtime macOS metadata exclusion tests passed.\n'

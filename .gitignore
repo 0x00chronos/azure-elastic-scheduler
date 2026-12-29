@@ -48,6 +48,16 @@ coverage.*
 id_rsa*
 id_ed25519*
 .DS_Store
+._*
+__MACOSX/
+.AppleDouble/
+.Spotlight-V100/
+.Trashes/
+.fseventsd/
+.TemporaryItems/
+.DocumentRevisions-V100/
+.VolumeIcon.icns
+.LSOverride
 
 # Scale operation state
 # Local infrastructure manifests and recovery state (not source examples).

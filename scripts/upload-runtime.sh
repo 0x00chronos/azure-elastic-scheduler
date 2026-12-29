@@ -81,10 +81,18 @@ package_runtime() (
     work=$(mktemp -d "$release/.publish.XXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     unset TAR_OPTIONS GZIP
-    export LC_ALL=C
+    # GNU tar ignores xattrs by default; exclude existing Finder metadata
+    # without filtering legitimate hidden runtime files.
+    export LC_ALL=C COPYFILE_DISABLE=1
+    local pattern
+    local -a mac_metadata=(.DS_Store '._*' __MACOSX .AppleDouble .Spotlight-V100 .Trashes .fseventsd .TemporaryItems .DocumentRevisions-V100 .VolumeIcon.icns .LSOverride)
+    local -a mac_excludes=()
+    for pattern in "${mac_metadata[@]}"; do
+        mac_excludes+=(--exclude="$pattern" --exclude="*/$pattern")
+    done
     for component in java spark; do
         log "Packaging $src/$component"
-        "$tar_bin" --sort=name --format=posix \
+        "$tar_bin" "${mac_excludes[@]}" --sort=name --format=posix \
             --pax-option=delete=atime,delete=ctime,exthdr.name=%d/PaxHeaders/%f \
             --mtime=@0 --owner=0 --group=0 --numeric-owner \
             -C "$src" -cf - "$component" | gzip -n > "$work/$component.tar.gz"

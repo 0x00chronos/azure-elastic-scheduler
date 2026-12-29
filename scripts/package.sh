@@ -20,6 +20,17 @@ if [[ "$mode" == deployment && "${GITHUB_ACTIONS:-}" == true ]]; then
 fi
 # Deployment archives can contain private keys and production configuration.
 umask 077
+# Suppress macOS tar's automatically generated AppleDouble metadata.
+export COPYFILE_DISABLE=1
+mac_metadata=(.DS_Store '._*' __MACOSX .AppleDouble .Spotlight-V100 .Trashes .fseventsd .TemporaryItems .DocumentRevisions-V100 .VolumeIcon.icns .LSOverride)
+mac_excludes=()
+mac_find_match=(-name "${mac_metadata[0]}")
+for pattern in "${mac_metadata[@]}"; do
+  mac_excludes+=(--exclude="$pattern" --exclude="*/$pattern")
+done
+for pattern in "${mac_metadata[@]:1}"; do
+  mac_find_match+=(-o -name "$pattern")
+done
 
 case "$target_os/$target_arch" in
   linux/amd64|linux/arm64|darwin/amd64|darwin/arm64) ;;
@@ -45,8 +56,11 @@ if [[ "$mode" == deployment ]]; then
   shopt -s dotglob nullglob
   for entry in conf/*; do
     [[ "${entry##*/}" != spark.example ]] || continue
+    for pattern in "${mac_metadata[@]}"; do
+      [[ "${entry##*/}" == $pattern ]] && continue 2
+    done
     local_conf+=("$entry")
-    unsupported="$(find "$entry" ! -type d ! -type f -print -quit)"
+    unsupported="$(find "$entry" \( "${mac_find_match[@]}" \) -prune -o \( ! -type d ! -type f \) -print -quit)"
     if [[ -n "$unsupported" ]]; then
       echo "Unsupported non-regular entry in local conf/; replace links or special files with regular files." >&2
       exit 2
@@ -74,7 +88,7 @@ install -m 0644 README.md LICENSE "$pkg/"
 install -m 0644 docs/design.md "$pkg/docs/"
 if [[ "$mode" == deployment ]]; then
   install -m 0600 cluster.yaml "$pkg/"
-  cp -pR "${local_conf[@]}" "$pkg/conf/"
+  tar "${mac_excludes[@]}" -cf - "${local_conf[@]}" | tar -xpf - -C "$pkg"
   # Keep executable init scripts executable, but only allow the owner to
   # access packaged config (including SSH private keys).
   chmod -R go-rwx "$pkg/conf"
@@ -103,7 +117,7 @@ if [[ ! "$commit" =~ ^[0-9a-fA-F]{40}$ ]]; then commit="unknown"; fi
 } > "$pkg/BUILD_INFO"
 
 archive="$name.tar.gz"
-tar -C "$stage" -czf "$stage/$archive" "$name"
+tar "${mac_excludes[@]}" -C "$stage" -czf "$stage/$archive" "$name"
 (
   cd "$stage"
   if command -v sha256sum >/dev/null 2>&1; then

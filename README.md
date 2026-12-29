@@ -47,7 +47,7 @@ make package TARGET_OS=linux TARGET_ARCH=amd64 VERSION=dev
 # 产物位于 dist/
 ```
 
-部署包保留当前根目录 `cluster.yaml` 和整个本地 `conf/` 的相对路径（排除 `conf/spark.example/`），包含实际 Spark/Hadoop 配置、SSH 密钥、自定义初始化材料；不含 `cluster.example.yaml`、Spark 配置模板、旧 examples、仓库根目录的环境文件、状态及运行时 staging。缺少实际 YAML 或本地 conf 时，打包会在编译前报错。绝对路径或 conf 之外的自定义文件需自行迁移到包内并修改路径。配置文件中的秘密不会被自动传到 GitHub；部署包本身可能含私钥、keytab 或其他敏感配置，归档及校验文件权限为 0600，解压后的实际配置仅允许所有者访问。请仅通过受控渠道交付给获授权的调度服务器。
+部署包保留当前根目录 `cluster.yaml` 和整个本地 `conf/` 的相对路径（排除 `conf/spark.example/`），包含实际 Spark/Hadoop 配置、SSH 密钥、自定义初始化材料；不含 `cluster.example.yaml`、Spark 配置模板、旧 examples、仓库根目录的环境文件、状态及运行时 staging。打包递归过滤 macOS 的 `.DS_Store`、`._*`、`__MACOSX/`、`.AppleDouble/` 等系统元数据，保留其他正常隐藏配置，不修改本地文件。缺少实际 YAML 或本地 conf 时，打包会在编译前报错。绝对路径或 conf 之外的自定义文件需自行迁移到包内并修改路径。配置文件中的秘密不会被自动传到 GitHub；部署包本身可能含私钥、keytab 或其他敏感配置，归档及校验文件权限为 0600，解压后的实际配置仅允许所有者访问。请仅通过受控渠道交付给获授权的调度服务器。
 
 CI 仍显式使用 `make package-template`，只收录模板，不收录任何本地配置。需要纯模板包时也可在本地使用该目标。两个目标采用相同命名规则，请通过不同 VERSION 区分部署包及模板包。
 
@@ -300,6 +300,6 @@ runtime_env="$(bash scripts/upload-runtime.sh sas <storage-account> runtime)" &&
 unset runtime_env
 ```
 
-`publish` 使用 GNU tar 和 gzip 确定性打包两个目录，保留原始 `java/`、`spark/` 内容和文件模式；本地包放到 `spark-runtime-stage/artifacts/jdk-<jdk-version>-spark-<spark-version>-<revision>/`，不同内容拒绝覆盖，失败后可用相同版本重试。macOS 使用 Homebrew GNU tar（`gtar`），Linux 使用 GNU tar。确认定制目录不含生产配置、密钥和 keytab。
+`publish` 使用 GNU tar 和 gzip 确定性打包两个目录，保留原始 `java/`、`spark/` 内容和文件模式（递归排除 macOS 系统元数据）；本地包放到 `spark-runtime-stage/artifacts/jdk-<jdk-version>-spark-<spark-version>-<revision>/`，不同内容拒绝覆盖，失败后可用相同版本重试。macOS 使用 Homebrew GNU tar（`gtar`），Linux 使用 GNU tar。确认定制目录不含生产配置、密钥和 keytab。
 
 默认中国区，不改变当前 Azure CLI 云环境；全球区使用 `AZURE_CLOUD=public`。默认 Blob 路径为 `runtime/jdk/17.0.21.1-1/linux-amd64/java.tar.gz` 和 `runtime/spark/3.5.0/v1/linux-amd64/spark.tar.gz`。同版本仅当远端 SHA256 元数据和长度与本地一致时跳过；不同内容使用新版本，禁止覆盖；不要同时运行多个上传者。上传使用单 Blob 短期 `rcw` SAS，初始化使用单 Blob 仅 `r` SAS。上传结果输出 YAML 中的两个 SHA256 值；节点安装再次核验实际内容 SHA256。账户 Key 不写入文件，不传给 AzCopy。请确认 Shared Key 访问已启用，并仅在受信终端、关闭 shell tracing 的情况下执行。脚本依赖 Azure CLI、AzCopy v10（上传阶段）及本地 SHA256 工具。
