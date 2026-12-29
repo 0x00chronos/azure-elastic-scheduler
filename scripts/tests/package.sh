@@ -5,11 +5,13 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
-mkdir -p scripts/init conf/spark.example docs
+mkdir -p scripts/init scripts/lib conf/spark.example conf/runtime.example docs
 cp "$root/Makefile" "$root/README.md" "$root/LICENSE" "$root/cluster.example.yaml" .
 cp "$root/docs/design.md" docs/
 cp "$root/scripts/"{package,download-runtime,upload-runtime}.sh scripts/
 cp "$root/scripts/init/"* scripts/init/
+cp "$root/scripts/lib/runtime-config.sh" scripts/lib/
+cp "$root/conf/runtime.example/runtime.conf" conf/runtime.example/
 cp "$root/conf/spark.example/spark-defaults.conf" conf/spark.example/
 
 cat > fake-go <<'GO'
@@ -49,7 +51,8 @@ if package package VERSION=missing-conf; then
 fi
 test ! -e build-called
 
-mkdir -p conf/spark conf/ssh conf/init
+mkdir -p conf/spark conf/ssh conf/init conf/runtime
+cp conf/runtime.example/runtime.conf conf/runtime/runtime.conf
 printf 'local Spark settings\n' > conf/spark/spark-defaults.conf
 touch conf/spark/.DS_Store conf/spark/._core-site.xml
 mkdir -p conf/spark/__MACOSX conf/init/.AppleDouble
@@ -88,6 +91,9 @@ cmp conf/init/.custom "$dest/conf/init/.custom"
 test -e conf/spark/.DS_Store
 test -L conf/spark/._link
 test ! -e "$dest/conf/spark.example"
+test ! -e "$dest/conf/runtime.example"
+cmp conf/runtime/runtime.conf "$dest/conf/runtime/runtime.conf"
+test -f "$dest/scripts/lib/runtime-config.sh"
 test ! -e "$dest/.env"
 test ! -e "$dest/.aes-state"
 grep -qx 'package_mode=deployment' "$dest/BUILD_INFO"
@@ -109,6 +115,8 @@ test ! -e "$dest/cluster.yaml"
 test ! -e "$dest/conf/ssh"
 test ! -e "$dest/conf/spark"
 test ! -e "$dest/conf/init"
+test ! -e "$dest/conf/runtime"
+test -f "$dest/conf/runtime.example/runtime.conf"
 grep -qx 'package_mode=template' "$dest/BUILD_INFO"
 
 rm build-called

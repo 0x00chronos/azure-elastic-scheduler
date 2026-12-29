@@ -4,54 +4,57 @@ set +x
 set -euo pipefail
 umask 077
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/runtime-config.sh"
+
 usage() {
     cat <<'USAGE'
 Usage:
-  upload-runtime.sh publish ACCOUNT CONTAINER [STAGE_DIR]
-  upload-runtime.sh upload  ACCOUNT CONTAINER [STAGE_DIR]
-  upload-runtime.sh sas    ACCOUNT CONTAINER
+  upload-runtime.sh [--config FILE] package [STAGE_DIR]
+  upload-runtime.sh [--config FILE] publish [ACCOUNT CONTAINER [STAGE_DIR]]
+  upload-runtime.sh [--config FILE] upload  [ACCOUNT CONTAINER [STAGE_DIR]]
+  upload-runtime.sh [--config FILE] sas     [ACCOUNT CONTAINER]
 
-Optional environment:
-  AZURE_STORAGE_KEY  Storage account key (otherwise prompt privately)
-  AZURE_CLOUD        china (default) or public
-  JDK_VERSION        17.0.21.1-1 (matches download-runtime.sh)
-  SPARK_VERSION      3.5.0
-  SPARK_REVISION     v1 (increment for each changed custom package)
-  SAS_TTL_HOURS      2 (1-24)
+Default config: conf/runtime/runtime.conf (or RUNTIME_CONFIG).
+package: build local versioned Java/Spark archives only; no Azure access.
+publish: build then upload using configured account/container.
+upload: upload the configured versioned archives (or explicit legacy STAGE_DIR).
+sas: emit fresh shell exports for short-lived, blob-specific read-only URLs.
 
-publish: package STAGE_DIR/java/ and STAGE_DIR/spark/ then upload.
-upload: use existing STAGE_DIR/java.tar.gz and STAGE_DIR/spark.tar.gz.
+AZURE_STORAGE_KEY comes from the environment or a private prompt, never config.
 The container must already exist. Existing blobs are never intentionally overwritten.
-The sas command emits shell exports for short-lived, blob-specific read-only URLs.
 USAGE
 }
-fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-log() { printf '[runtime] %s\n' "$*" >&2; }
+fail() { runtime_fail "$@"; }
+log() { runtime_log "$@"; }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then usage; exit 0; fi
-[[ $# -ge 3 && $# -le 4 ]] || { usage >&2; exit 2; }
-mode=$1 account=$2 container=$3
-stage=${4:-spark-runtime-stage}
+config=$runtime_config_default
+if [[ "${1:-}" == --config ]]; then [[ $# -ge 2 ]] || fail 'Missing --config file'; config=$2; shift 2; fi
+[[ $# -ge 1 ]] || { usage >&2; exit 2; }
+mode=$1; shift
+runtime_load "$config"
+explicit_stage=false
 case "$mode" in
-    upload|publish) ;;
-    sas) [[ $# -eq 3 ]] || fail 'sas does not take a staging directory' ;;
+    package)
+        [[ $# -le 1 ]] || { usage >&2; exit 2; }
+        if [[ $# -eq 1 ]]; then stage=$1; explicit_stage=true; fi
+        ;;
+    publish|upload|sas)
+        case $# in
+            0) ;;
+            2) account=$1; container=$2 ;;
+            3) [[ "$mode" != sas ]] || fail 'sas does not take a staging directory'
+               account=$1; container=$2; stage=$3; explicit_stage=true ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        [[ "$account" =~ ^[a-z0-9]{3,24}$ ]] || fail 'Set STORAGE_ACCOUNT in runtime config or specify account and container'
+        [[ "$container" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ && "$container" != *--* ]] || fail 'Invalid container name'
+        ;;
     *) usage >&2; exit 2 ;;
 esac
-
-jdk_version=${JDK_VERSION:-17.0.21.1-1}
-spark_version=${SPARK_VERSION:-3.5.0}
-revision=${SPARK_REVISION:-v1}
-ttl=${SAS_TTL_HOURS:-2}
-[[ "$account" =~ ^[a-z0-9]{3,24}$ ]] || fail 'Invalid storage account name'
-[[ "$container" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ && "$container" != *--* ]] || fail 'Invalid container name'
-for component in "$jdk_version" "$spark_version" "$revision"; do
-    [[ "$component" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$ ]] || fail 'Invalid version or revision'
-done
-[[ "$ttl" =~ ^([1-9]|1[0-9]|2[0-4])$ ]] || fail 'SAS_TTL_HOURS must be 1-24'
-case "${AZURE_CLOUD:-china}" in
+case "$cloud" in
     china) suffix=blob.core.chinacloudapi.cn ;;
     public) suffix=blob.core.windows.net ;;
-    *) fail 'AZURE_CLOUD must be china or public' ;;
 esac
 endpoint="https://$account.$suffix"
 base="$endpoint/$container"
@@ -62,7 +65,12 @@ spark_blob="spark/$spark_version/$revision/linux-amd64/spark.tar.gz"
 # use a new artifact path. Tar root names java/ and spark/ remain unchanged.
 package_runtime() (
     set -euo pipefail
-    local src=$1 release work tar_bin component target
+    local src=$1 release work='' tar_bin component target
+    runtime_lock
+    trap '[[ -z "$work" ]] || rm -rf -- "$work"; rmdir -- "$stage/.runtime.lock" || true' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    runtime_check_versions
     for component in java spark; do
         [[ -d "$src/$component" && ! -L "$src/$component" ]] ||
             fail "Missing directory or unexpected symlink: $src/$component"
@@ -79,7 +87,6 @@ package_runtime() (
     mkdir -p -- "$release"
     [[ ! -L "$release" ]] || fail "Artifact directory is a symlink: $release"
     work=$(mktemp -d "$release/.publish.XXXXXX")
-    trap 'rm -rf -- "$work"' EXIT
     unset TAR_OPTIONS GZIP
     # GNU tar ignores xattrs by default; exclude existing Finder metadata
     # without filtering legitimate hidden runtime files.
@@ -116,15 +123,28 @@ package_runtime() (
     printf '%s' "$release"
 )
 
+if [[ "$mode" != sas ]]; then runtime_stage no; fi
+if [[ "$mode" == package ]]; then
+    package_runtime "$stage"
+    printf '\n'
+    exit 0
+fi
 command -v az >/dev/null || fail 'Azure CLI is required'
 if [[ "$mode" == upload || "$mode" == publish ]]; then
     command -v azcopy >/dev/null || fail 'AzCopy v10 is required'
     if [[ "$mode" == publish ]]; then
         stage=$(package_runtime "$stage")
         mode=upload
+    elif [[ "$explicit_stage" == false ]]; then
+        versioned="$stage/artifacts/jdk-$jdk_version-spark-$spark_version-$revision"
+        if [[ -e "$versioned" || -L "$versioned" ]]; then
+            [[ -d "$versioned" && ! -L "$versioned" && ! -L "$stage/artifacts" ]] ||
+                fail 'Unexpected versioned artifact directory type'
+            stage=$versioned
+        fi
     fi
     for file in "$stage/java.tar.gz" "$stage/spark.tar.gz"; do
-        [[ -f "$file" && -s "$file" ]] || fail "Missing or empty archive: $file"
+        [[ -f "$file" && ! -L "$file" && -s "$file" ]] || fail "Missing or unsafe archive: $file"
     done
 fi
 

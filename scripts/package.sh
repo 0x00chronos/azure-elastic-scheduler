@@ -22,6 +22,7 @@ fi
 umask 077
 # Suppress macOS tar's automatically generated AppleDouble metadata.
 export COPYFILE_DISABLE=1
+unset TAR_OPTIONS GZIP
 mac_metadata=(.DS_Store '._*' __MACOSX .AppleDouble .Spotlight-V100 .Trashes .fseventsd .TemporaryItems .DocumentRevisions-V100 .VolumeIcon.icns .LSOverride)
 mac_excludes=()
 mac_find_match=(-name "${mac_metadata[0]}")
@@ -55,7 +56,7 @@ if [[ "$mode" == deployment ]]; then
   fi
   shopt -s dotglob nullglob
   for entry in conf/*; do
-    [[ "${entry##*/}" != spark.example ]] || continue
+    case "${entry##*/}" in spark.example|runtime.example) continue ;; esac
     for pattern in "${mac_metadata[@]}"; do
       [[ "${entry##*/}" == $pattern ]] && continue 2
     done
@@ -71,6 +72,13 @@ if [[ "$mode" == deployment ]]; then
     echo "Local conf/ contains no deployment files or directories." >&2
     exit 2
   fi
+  # Deployments should carry the actual runtime config, not its example.
+  # Validate its literal settings without requiring downloads or Azure access.
+  (
+    source "$root/scripts/lib/runtime-config.sh"
+    runtime_load "$root/conf/runtime/runtime.conf"
+    if [[ -e "$stage" || -L "$stage" ]]; then runtime_stage no; fi
+  )
 fi
 
 name="azure-elastic-scheduler-${version}-${target_os}-${target_arch}"
@@ -78,7 +86,7 @@ mkdir -p dist
 stage="$(mktemp -d "$root/dist/.package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 pkg="$stage/$name"
-mkdir -p "$pkg/bin" "$pkg/docs" "$pkg/conf" "$pkg/scripts/init"
+mkdir -p "$pkg/bin" "$pkg/docs" "$pkg/conf" "$pkg/scripts/init" "$pkg/scripts/lib"
 
 # Explicit platform and static Go build, independent of the compiler host.
 CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" \
@@ -94,12 +102,14 @@ if [[ "$mode" == deployment ]]; then
   chmod -R go-rwx "$pkg/conf"
 else
   install -m 0644 cluster.example.yaml "$pkg/"
-  mkdir -p "$pkg/conf/spark.example"
+  mkdir -p "$pkg/conf/spark.example" "$pkg/conf/runtime.example"
   install -m 0644 conf/spark.example/spark-defaults.conf "$pkg/conf/spark.example/"
+  install -m 0644 conf/runtime.example/runtime.conf "$pkg/conf/runtime.example/"
 fi
 install -m 0644 scripts/init/cloud-init.yaml "$pkg/scripts/init/"
 install -m 0755 scripts/init/master.sh scripts/init/worker.sh scripts/init/vm-bootstrap.sh "$pkg/scripts/init/"
 install -m 0755 scripts/download-runtime.sh scripts/upload-runtime.sh "$pkg/scripts/"
+install -m 0644 scripts/lib/runtime-config.sh "$pkg/scripts/lib/"
 
 # Only the explicit configuration paths above are included; never copy state, logs or environment files from the repository root.
 commit="${GITHUB_SHA:-}"

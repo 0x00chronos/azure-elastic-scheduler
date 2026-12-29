@@ -33,8 +33,12 @@ fetch "$SPARK_URL" spark.tar.gz "$SPARK_SHA"
 tar --no-same-owner -xzf "$work/java.tar.gz" -C "$work"
 tar --no-same-owner -xzf "$work/spark.tar.gz" -C "$work"
 [[ -x $work/java/bin/java && -x $work/spark/bin/spark-submit && -x $work/spark/sbin/start-master.sh && -x $work/spark/sbin/start-worker.sh ]]
-"$work/java/bin/java" -version 2>&1 | grep -E 'version "17[.]' 
+"$work/java/bin/java" -version 2>&1 | grep -E 'version "17[.]'
 install -d -m 0755 "$work/spark/conf" "$work/spark/logs" "$work/spark/work"
+# Validate the supported Spark release family before moving anything into /opt.
+# Exact artifact identity is still pinned by the configured SHA256.
+JAVA_HOME="$work/java" SPARK_HOME="$work/spark" SPARK_CONF_DIR="$work/spark/conf" \
+    "$work/spark/bin/spark-submit" --version 2>&1 | grep -E 'version 3[.]5[.][0-9]+([[:space:]]|$)'
 if [[ $RUN_AS == spark ]]; then
     if ! id spark >/dev/null 2>&1; then useradd --system --user-group --home-dir /opt/spark --no-create-home --shell /usr/sbin/nologin spark; fi
     [[ $(id -u spark) != 0 && $(id -gn spark) == spark ]]
@@ -51,6 +55,5 @@ export PATH="$JAVA_HOME/bin:$SPARK_HOME/bin:$SPARK_HOME/sbin:$PATH"
 ENV
 chmod 644 /etc/profile.d/spark.sh
 source /etc/profile.d/spark.sh
-spark-submit --version 2>&1 | grep -E 'version 3[.]5[.]0([[:space:]]|$)'
 printf '%s %s %s\n' "$JAVA_SHA" "$SPARK_SHA" "$RUN_AS" > "$marker"
 echo 'Runtime ready'

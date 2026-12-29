@@ -38,7 +38,7 @@ cd "${archive%.tar.gz}"
 ./bin/azure-elastic-scheduler --help
 ```
 
-压缩包自带 CLI、README、LICENSE、设计文档、唯一标准集群模板、Spark 配置模板、可选 VM 初始化脚本及运行时工具及 BUILD_INFO（构建版本、提交、目标平台、Go 版本）；不打包用户本地配置、密钥、状态或日志。macOS 二进制是 CLI 而非签名的 App。GitHub Actions Artifacts 不是永久 GitHub Releases。
+压缩包自带 CLI、README、LICENSE、设计文档、唯一标准集群模板、Spark 和运行时配置模板、可选 VM 初始化脚本及运行时工具及 BUILD_INFO（构建版本、提交、目标平台、Go 版本）；不打包用户本地配置、密钥、状态或日志。macOS 二进制是 CLI 而非签名的 App。GitHub Actions Artifacts 不是永久 GitHub Releases。
 
 本地默认构建**实际部署包**（不是模板包），可以显式指定目标平台：
 
@@ -47,7 +47,7 @@ make package TARGET_OS=linux TARGET_ARCH=amd64 VERSION=dev
 # 产物位于 dist/
 ```
 
-部署包保留当前根目录 `cluster.yaml` 和整个本地 `conf/` 的相对路径（排除 `conf/spark.example/`），包含实际 Spark/Hadoop 配置、SSH 密钥、自定义初始化材料；不含 `cluster.example.yaml`、Spark 配置模板、旧 examples、仓库根目录的环境文件、状态及运行时 staging。打包递归过滤 macOS 的 `.DS_Store`、`._*`、`__MACOSX/`、`.AppleDouble/` 等系统元数据，保留其他正常隐藏配置，不修改本地文件。缺少实际 YAML 或本地 conf 时，打包会在编译前报错。绝对路径或 conf 之外的自定义文件需自行迁移到包内并修改路径。配置文件中的秘密不会被自动传到 GitHub；部署包本身可能含私钥、keytab 或其他敏感配置，归档及校验文件权限为 0600，解压后的实际配置仅允许所有者访问。请仅通过受控渠道交付给获授权的调度服务器。
+部署包保留当前根目录 `cluster.yaml` 和整个本地 `conf/` 的相对路径（排除 `conf/spark.example/`、`conf/runtime.example/`），包含实际 Spark/Hadoop 配置、`conf/runtime/runtime.conf`、SSH 密钥、自定义初始化材料；不含 `cluster.example.yaml`、Spark 配置模板、旧 examples、仓库根目录的环境文件、状态及运行时 staging。打包递归过滤 macOS 的 `.DS_Store`、`._*`、`__MACOSX/`、`.AppleDouble/` 等系统元数据，保留其他正常隐藏配置，不修改本地文件。缺少实际 YAML、本地 conf 或有效的 `conf/runtime/runtime.conf` 时，打包会在编译前报错。即使只部署已有的运行时，也需复制一次运行时配置模板（不会执行下载）。绝对路径或 conf 之外的自定义文件需自行迁移到包内并修改路径。配置文件中的秘密不会被自动传到 GitHub；部署包本身可能含私钥、keytab 或其他敏感配置，归档及校验文件权限为 0600，解压后的实际配置仅允许所有者访问。请仅通过受控渠道交付给获授权的调度服务器。
 
 CI 仍显式使用 `make package-template`，只收录模板，不收录任何本地配置。需要纯模板包时也可在本地使用该目标。两个目标采用相同命名规则，请通过不同 VERSION 区分部署包及模板包。
 
@@ -60,6 +60,8 @@ cluster.example.yaml           # 版本化的唯一标准集群模板
 cluster.yaml                   # 本地真实集群配置（Git 忽略）
 conf/
   spark.example/               # 版本化 Spark 配置模板
+  runtime.example/runtime.conf # 版本化运行时配置模板
+  runtime/runtime.conf         # 本地工作目录、版本、Blob 配置（Git 忽略）
   spark/                       # 本地 Spark/Hadoop 配置（Git 忽略）
   ssh/                         # 本地 SSH 密钥（Git 忽略）
   init/                        # 本地自定义 VM 初始化材料（Git 忽略）
@@ -67,6 +69,7 @@ scripts/
   download-runtime.sh          # 下载、校验与解压 JDK/Spark
   upload-runtime.sh            # 封装、上传及签发 Blob SAS
   package.sh                   # 本地部署包 / CI 模板包
+  lib/runtime-config.sh        # 两个运行时脚本共用的配置解析与工作目录校验
   init/                        # 可选纯 VM 模式的初始化脚本样例
 internal/sparkbootstrap/       # CLI 内嵌的 Spark 安装逻辑，无需单独部署
 ```
@@ -75,13 +78,14 @@ internal/sparkbootstrap/       # CLI 内嵌的 Spark 安装逻辑，无需单独
 
 ```bash
 test -e cluster.yaml || cp cluster.example.yaml cluster.yaml
-mkdir -p conf/spark conf/ssh conf/init
+mkdir -p conf/spark conf/ssh conf/init conf/runtime
+test -e conf/runtime/runtime.conf || cp conf/runtime.example/runtime.conf conf/runtime/runtime.conf
 test -e conf/spark/spark-defaults.conf || cp conf/spark.example/spark-defaults.conf conf/spark/
 # 使用专用 SSH 密钥（已有密钥不要覆盖）
 test -e conf/ssh/id_ed25519 || ssh-keygen -t ed25519 -N '' -f conf/ssh/id_ed25519
 ```
 
-将本地 `cluster.yaml` 的订阅、资源组、区域、已有子网、规格、镜像、IP、认证及 SHA256 改为实际值。模板支持 Master/Worker 独立配置，以及纯 VM 或 Blob/SCP 一键 Spark 模式。实际配置文件、`conf/spark/`、`conf/ssh/`、`conf/init/` 和运行时 staging 都不会被后续 Git 拉取覆盖。模板更新后，按需对比 `diff -u cluster.yaml cluster.example.yaml`，手动合并新字段。
+将本地 `cluster.yaml` 的订阅、资源组、区域、已有子网、规格、镜像、IP、认证及 SHA256 改为实际值。模板支持 Master/Worker 独立配置，以及纯 VM 或 Blob/SCP 一键 Spark 模式。实际配置文件、`conf/spark/`、`conf/runtime/`、`conf/ssh/`、`conf/init/` 和默认运行时 staging 都不会被后续 Git 拉取覆盖。模板更新后，按需对比 `diff -u cluster.yaml cluster.example.yaml`，手动合并新字段。
 
 ### 旧目录一次性迁移（仅旧版已有本地修改时）
 
@@ -257,7 +261,7 @@ auth:
 
 标准模板默认启用 `spark`；旧 v2 配置需移除两角色的 `init_script_file`、`init_script`、`custom_data_file`，再加入模板的 `spark` 段。未配置 `spark` 时保留原纯基础设施模式。此模式不进行 Spark 作业编排。
 
-1. Linux 调度机执行 `bash scripts/download-runtime.sh`。脚本只下载校验官方 Microsoft OpenJDK 17 和 Spark 3.5.0 Hadoop 3/Scala 2.12。不封装、不上传；自行调整 `spark-runtime-stage/spark/`（JAR 等），然后在 staging 目录执行 `tar -czf java.tar.gz java; tar -czf spark.tar.gz spark; sha256sum java.tar.gz spark.tar.gz`。通过下方 `scripts/upload-runtime.sh` 上传到私有 Blob，填入最终 SHA256。Java 17 是 Spark 3.5.0 官方支持的最高 Java 主版本；Spark 3.5.0 本身是老版本，需评估补丁风险。
+1. 先配置下文的 `conf/runtime/runtime.conf`，按需下载或重复解压、定制 Spark JAR、封装并上传到私有 Blob，填入最终 SHA256。脚本支持 Microsoft OpenJDK 17 与 Spark 3.5.x Hadoop 3/Scala 2.12 的 Linux amd64 发行包（默认 Spark 3.5.0）；更高主版本需要单独兼容性验证。Spark 3.5.0 本身是老版本，需评估补丁风险。
 2. 配置 `spark.config_dir: conf/spark`（相对 YAML 或绝对路径），放入自己的 `core-site.xml`、`hdfs-site.xml`、`hive-site.xml`、`spark-defaults.conf`、`spark-env.sh` 等平面普通文件；不要提交生产配置和密钥。`spark-env.sh` 不应覆盖 CLI 约定的 JAVA_HOME、SPARK_HOME、SPARK_PID_DIR、SPARK_IDENT_STRING 和 Master RPC/UI 端口。提供两个角色公共 SSH 公钥匹配的本地专用无口令私钥（0600），节点管理员需支持 `sudo -n`，不要开放 root SSH。
 3. 在运行 `install` 或 `create` 前，将两个仅限单 Blob、短效只读 HTTPS SAS URL 设置为 `AES_JAVA_BLOB_URL`、`AES_SPARK_BLOB_URL` 环境变量。不要提交到 Git、写入 YAML 或命令历史。CLI 经 SSH stdin 将地址交给节点下载，不放入 ARM custom data、计划或输出。要求节点能访问 Blob、调度机能访问节点私网 SSH、各节点互通 Spark 端口。若不允许 TOFU，预先验证并登记 VM 的 SSH host key；默认示例显式接受首次连接，之后拒绝变化。known-hosts 文件在 `--state-dir` 下，以 scope key 命名，host alias 为 `aes-` 加 SHA256(ARM ID + NUL + VM unique ID)。仅在受信私网使用 TOFU，首连仍不具备独立主机身份验证。受信用户才可访问 Spark RPC/UI，Spark 认证/网络 ACL 由部署者配置。
 
@@ -281,25 +285,61 @@ azure-elastic-scheduler destroy --config "$C" --execute --yes --ack-single-write
 
 `destroy --execute` 单次调用保存并展示新清单，要求输入集群名，确认后重新校验身份、磁盘、网卡，按 Worker → Master 销毁。旧的 `--plan-out` / `--apply-plan` 流程仍然有效。CLI 不会自发销毁失败的创建。分阶段/全流程均不自动回收、重启、覆盖已有不同指纹的运行时或配置；如果 guest 阶段失败，看 `/var/log/spark-init.log` 及 Spark 日志，在相同状态目录继续指定阶段。ARM 不确定失败仍保留原恢复 journal 并阻止后续写操作。JDK/Spark 解包固定到 `/opt/java` 和 `/opt/spark`；root 安装并管理启动，默认使用无登录权限的 spark 服务账户运行 JVM/Executor（`spark.run_as_root: true` 可显式使用 root，仅适用于完全受信单租户；提交的 Spark 代码会继承 Worker 身份，root Worker 意味着任意提交代码以 root 执行）。共享服务账户不是多租户安全隔离，需限制受信提交者，禁用未使用的 REST 提交接口。环境写入 `/etc/profile.d/spark.sh`。实际 Spark 可用性只在所有指定 Worker ALIVE 后报告；不代表 Hadoop/Job 作业或网络 ACL 已验收。Ephemeral OS Disk 不持久化任务结果。`verify` 是实际联机检查，不执行作业。`status` 不连接 guest。包文件必须来自自己可信的构建，SHA256 不证明来源真实性。下载脚本的签名/发布渠道可另外核实。
 
-### 上传运行时包与生成只读 SAS
+### 运行时配置、缓存、封装与上传
+
+从模板复制一次（已有本地配置不要覆盖）：
 
 ```bash
-# 手动封装后，在仓库根目录运行（容器应已创建；按提示输入账户 Key）
-bash scripts/upload-runtime.sh upload <storage-account> runtime spark-runtime-stage
+mkdir -p conf/runtime
+test -e conf/runtime/runtime.conf || cp conf/runtime.example/runtime.conf conf/runtime/runtime.conf
+```
 
-# 已完成定制但还没有打包：一键封装和上传（推荐）
-bash scripts/upload-runtime.sh publish <storage-account> runtime spark-runtime-stage
+编辑 `conf/runtime/runtime.conf`，例如：
 
-# 自定义 Spark 内容变更后，递增版本；上传和签发 SAS 使用同样的版本
-SPARK_REVISION=v2 bash scripts/upload-runtime.sh publish <storage-account> runtime spark-runtime-stage
+```ini
+STAGE_DIR=../../spark-runtime-stage
+JDK_VERSION=17.0.21.1-1
+SPARK_VERSION=3.5.0
+SPARK_REVISION=v1
+AZURE_CLOUD=china
+STORAGE_ACCOUNT=yourstorageaccount
+STORAGE_CONTAINER=runtime
+SAS_TTL_HOURS=2
+```
 
-# 每次创建前刷新只读 URL；仅在受信本地终端使用，不输出、不持久化 SAS
-# 使用实际上传时的 SPARK_REVISION；默认 v1。无需本地 tar 包。
-runtime_env="$(bash scripts/upload-runtime.sh sas <storage-account> runtime)" &&
+该文件使用字面 `KEY=value`（不要加引号或 shell 表达式）；相对 `STAGE_DIR` 以配置文件所在目录为基准，不受执行目录影响，支持绝对路径及带空格路径。默认保留原来的仓库根目录 `spark-runtime-stage/`（Git 忽略），也可用被忽略的 `runtime-workspaces/` 或仓库外专用目录。禁止把工作目录放进 conf、代码或 dist；自定义仓库内其他路径需自行设 Git 忽略。存储 Key 不写配置文件，由环境变量或私密提示输入。
+
+```text
+<STAGE_DIR>/
+  downloads/    # 原始版本化官方压缩包及校验文件
+  java/         # 可用的工作树
+  spark/        # 在 jars/ 内自行定制
+  backups/      # 每次成功重置前的旧工作树（包含定制 JAR）
+  artifacts/    # 版本化、不可覆盖的发布压缩包
+```
+
+```bash
+# 下载缺失版本；命中且校验通过的缓存不联网。每次重新解压，替换工作树。
+bash scripts/download-runtime.sh
+
+# 定制 STAGE_DIR/spark/jars/，然后任选一条路径：
+# A. 分别打包与上传（打包不需要 Azure CLI、AzCopy 或密钥）
+bash scripts/upload-runtime.sh package &&
+bash scripts/upload-runtime.sh upload
+
+# B. 已完成定制，一键打包并上传
+bash scripts/upload-runtime.sh publish
+
+# 每次创建前刷新只读 URL；无需本地 tar 包或工作目录
+runtime_env="$(bash scripts/upload-runtime.sh sas)" &&
     eval "$runtime_env"
 unset runtime_env
 ```
 
-`publish` 使用 GNU tar 和 gzip 确定性打包两个目录，保留原始 `java/`、`spark/` 内容和文件模式（递归排除 macOS 系统元数据）；本地包放到 `spark-runtime-stage/artifacts/jdk-<jdk-version>-spark-<spark-version>-<revision>/`，不同内容拒绝覆盖，失败后可用相同版本重试。macOS 使用 Homebrew GNU tar（`gtar`），Linux 使用 GNU tar。确认定制目录不含生产配置、密钥和 keytab。
+重复执行 download 时，已有官方包和 sidecar 会重新核验哈希，若有效则零下载；缺失或校验失败才重新获取，变更 Spark 版本不重下相同 JDK。两套新目录均解压并检查通过才迁移旧工作树至 `backups/reset.*` 并替换；正常失败/中断尽力回滚，保留可恢复备份，不主动清理旧缓存或备份。强制终止后核对工作树及备份再处理残留 `.runtime.lock`。**download 是重置操作**，不会把上次的自定义 JAR 混进新 Spark，日常发布已定制目录仅运行 package/publish。建议把定制 JAR/版本清单独立保存，定期按需清理不再需要的旧备份。
 
-默认中国区，不改变当前 Azure CLI 云环境；全球区使用 `AZURE_CLOUD=public`。默认 Blob 路径为 `runtime/jdk/17.0.21.1-1/linux-amd64/java.tar.gz` 和 `runtime/spark/3.5.0/v1/linux-amd64/spark.tar.gz`。同版本仅当远端 SHA256 元数据和长度与本地一致时跳过；不同内容使用新版本，禁止覆盖；不要同时运行多个上传者。上传使用单 Blob 短期 `rcw` SAS，初始化使用单 Blob 仅 `r` SAS。上传结果输出 YAML 中的两个 SHA256 值；节点安装再次核验实际内容 SHA256。账户 Key 不写入文件，不传给 AzCopy。请确认 Shared Key 访问已启用，并仅在受信终端、关闭 shell tracing 的情况下执行。脚本依赖 Azure CLI、AzCopy v10（上传阶段）及本地 SHA256 工具。
+三个脚本阶段统一读取实际配置；如需多套环境，选用 `--config /path/to/runtime.conf`（放在脚本名称之后、子命令之前）或 `RUNTIME_CONFIG`。旧位置参数及旧版本/云环境变量覆盖仍兼容，但推荐只修改配置，避免 upload 与 sas 选错版本。旧工作树没有版本标记时，仅兼容原脚本默认版本并提示先确认；新下载会写入版本标记，打包发现基础版本不一致即拒绝。
+
+`package` / `publish` 使用 GNU tar 和 gzip 确定性打包两个目录，保留原始 `java/`、`spark/` 内容和文件模式（递归排除 macOS 系统元数据）；本地包放到 `<STAGE_DIR>/artifacts/jdk-<jdk-version>-spark-<spark-version>-<revision>/`，不同内容拒绝覆盖，失败后可用相同版本重试。修改 Spark JAR 时先递增配置中的 SPARK_REVISION；Java 的远端路径只由 JDK 版本标识，同一 JDK 版本应保持原始 Java 包不变，不能靠 Spark revision 覆盖不同 Java 包。macOS 使用 Homebrew GNU tar（`gtar`），Linux 使用 GNU tar。确认定制目录不含生产配置、密钥和 keytab。
+
+默认中国区，不改变当前 Azure CLI 云环境；全球区在运行时配置内设置 `AZURE_CLOUD=public`。默认 Blob 路径为 `runtime/jdk/17.0.21.1-1/linux-amd64/java.tar.gz` 和 `runtime/spark/3.5.0/v1/linux-amd64/spark.tar.gz`。同版本仅当远端 SHA256 元数据和长度与本地一致时跳过；不同内容使用新版本，禁止覆盖；不要同时运行多个跨机器上传者；本地工作目录有互斥锁。仅在两个 Blob 都验证完成后更新 cluster.yaml 内的 SHA256；SAS 即将过期时先刷新，再执行 install/create。上传使用单 Blob 短期 `rcw` SAS，初始化使用单 Blob 仅 `r` SAS。上传结果输出 YAML 中的两个 SHA256 值；节点安装再次核验实际内容 SHA256。账户 Key 不写入文件，不传给 AzCopy。请确认 Shared Key 访问已启用，并仅在受信终端、关闭 shell tracing 的情况下执行。脚本依赖 Azure CLI、AzCopy v10（上传阶段）及本地 SHA256 工具。

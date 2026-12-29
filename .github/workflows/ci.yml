@@ -34,8 +34,10 @@ jobs:
           go mod verify
       - name: Check formatting, vet, race tests, and build
         run: make check
-      - name: Verify deployment and template package contents
-        run: bash scripts/tests/package.sh
+      - name: Verify deployment and template package contents and runtime cache
+        run: |
+          bash scripts/tests/package.sh
+          bash scripts/tests/runtime.sh
       - name: Check module files are tidy
         run: |
           go mod tidy
@@ -89,6 +91,9 @@ jobs:
           test ! -e cluster.yaml
           test ! -e conf/ssh
           test ! -e conf/spark
+          test ! -e conf/runtime
+          test -f conf/runtime.example/runtime.conf
+          test -f scripts/lib/runtime-config.sh
           cp cluster.example.yaml cluster.yaml
           mkdir -p conf/ssh conf/spark
           cp conf/spark.example/spark-defaults.conf conf/spark/

@@ -78,7 +78,10 @@ destroy-plan*.json
 /conf/*
 !/conf/spark.example/
 !/conf/spark.example/**
+!/conf/runtime.example/
+!/conf/runtime.example/runtime.conf
 /spark-runtime-stage/
+/runtime-workspaces/
 /spark-conf/
 # Retired layout: ignore leftovers from older installations.
 /examples/

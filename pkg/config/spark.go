@@ -35,6 +35,20 @@ var shaPattern = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 var envPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var confName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
+// Known Finder metadata is not Spark configuration. Keep other paths subject
+// to the strict flat, regular-file policy.
+func macMetadataName(name string) bool {
+	if strings.HasPrefix(name, "._") {
+		return true
+	}
+	switch name {
+	case ".DS_Store", "__MACOSX", ".AppleDouble", ".Spotlight-V100", ".Trashes", ".fseventsd", ".TemporaryItems", ".DocumentRevisions-V100", ".VolumeIcon.icns", ".LSOverride":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c Cluster) ReadSparkInputs(online, needURLs, needConfig bool, mm, wm Material) (*SparkInputs, error) {
 	if c.Spark == nil {
 		return nil, nil
@@ -60,6 +74,9 @@ func (c Cluster) ReadSparkInputs(online, needURLs, needConfig bool, mm, wm Mater
 		}
 		var total int64
 		for _, e := range entries {
+			if macMetadataName(e.Name()) {
+				continue
+			}
 			info, err := e.Info()
 			if err != nil || !info.Mode().IsRegular() || !confName.MatchString(e.Name()) {
 				return nil, errors.New("spark.config_dir must contain only regular, safely named files")
