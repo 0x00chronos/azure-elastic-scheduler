@@ -42,7 +42,7 @@ CURL
 chmod 0755 tools/curl
 export PATH="$tmp/tools:$PATH" FIXTURE_CALLS="$tmp/calls" FIXTURE_DIR="$tmp/fixture"
 # No legacy environment override may change this fixture.
-unset JDK_VERSION SPARK_VERSION SPARK_REVISION AZURE_CLOUD SAS_TTL_HOURS
+unset JDK_VERSION SPARK_VERSION SPARK_REVISION AZURE_CLOUD SAS_TTL_HOURS AZURE_STORAGE_AUTH_MODE
 cat > config/runtime.conf <<'CONFIG'
 STAGE_DIR=../work with spaces
 JDK_VERSION=17.0.21.1-1
@@ -113,44 +113,41 @@ test ! -e "$stage/.runtime.lock"
 rm tools/mv
 # Confirm SAS and upload use the configured destination and chosen revision.
 artifact=$(pack)
-export FIXTURE_ARTIFACT="$artifact"
-cat > tools/az <<'AZ'
+# Exercise the shell entry point's routing and credentials in both modes.
+# The actual Python helper is tested separately with mocked HEAD/AzCopy.
+cat > tools/python3 <<'PYMOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-operation=$3
-shift 3
-blob= query=
-while (( $# )); do
-  case "$1" in
-    --name) blob=$2; shift ;;
-    --query) query=$2; shift ;;
-    --account-name) [[ "$2" == fakeaccount ]]; shift ;;
-    --container-name) [[ "$2" == runtime ]]; shift ;;
-    --blob-endpoint) [[ "$2" == https://fakeaccount.blob.core.chinacloudapi.cn ]]; shift ;;
-  esac
-  shift
-done
-case "$blob" in
-  jdk/17.0.21.1-1/linux-amd64/java.tar.gz) file="$FIXTURE_ARTIFACT/java.tar.gz" ;;
-  spark/3.5.1/v1/linux-amd64/spark.tar.gz) file="$FIXTURE_ARTIFACT/spark.tar.gz" ;;
-  *) exit 2 ;;
+[[ "${1##*/}" == blob_runtime.py && "$3" == fakeaccount && "$4" == china && "$5" == runtime && "$6" == 2 ]]
+[[ "$9" == jdk/17.0.21.1-1/linux-amd64/java.tar.gz && "${10}" == spark/3.5.1/v1/linux-amd64/spark.tar.gz ]]
+case "$7" in
+    key) [[ "$AZURE_STORAGE_KEY" == synthetic-key ]] ;;
+    sas) [[ "$AZURE_STORAGE_SAS_TOKEN" == synthetic-sas ]] ;;
+    *) exit 4 ;;
 esac
-case "$operation/$query" in
-  exists/exists) echo true ;;
-  show/metadata.sha256) if command -v sha256sum >/dev/null; then sha256sum "$file" | awk '{print $1}'; else shasum -a 256 "$file" | awk '{print $1}'; fi ;;
-  show/properties.contentLength) wc -c < "$file" | tr -d '[:space:]' ;;
-  generate-sas/) echo 'sig=synthetic-fixture' ;;
-  *) exit 3 ;;
+case "$2" in
+    upload)
+        test -f "$8/java.tar.gz"
+        test -f "$8/spark.tar.gz"
+        printf 'spark:\n  java_sha256: fixture\n  spark_sha256: fixture\n'
+        ;;
+    sas) printf 'export AES_JAVA_BLOB_URL=fixture\nexport AES_SPARK_BLOB_URL=fixture\n' ;;
+    *) exit 5 ;;
 esac
-AZ
-printf '#!/bin/bash\nexit 1\n' > tools/azcopy
-chmod 0755 tools/az tools/azcopy
+PYMOCK
+chmod 0755 tools/python3
+printf '#!/bin/bash\nexit 97\n' > tools/azcopy
+chmod 0755 tools/azcopy
 result=$(AZURE_STORAGE_KEY=synthetic-key bash "$root/scripts/upload-runtime.sh" --config "$config" upload)
 grep -q 'java_sha256:' <<< "$result"
-grep -q 'spark_sha256:' <<< "$result"
 result=$(AZURE_STORAGE_KEY=synthetic-key bash "$root/scripts/upload-runtime.sh" --config "$config" sas)
-grep -q 'spark/3.5.1/v1/linux-amd64/spark.tar.gz' <<< "$result"
-grep -q 'jdk/17.0.21.1-1/linux-amd64/java.tar.gz' <<< "$result"
+grep -q 'AES_JAVA_BLOB_URL=' <<< "$result"
+printf '\nAUTH_MODE=sas\n' >> "$config"
+result=$(AZURE_STORAGE_SAS_TOKEN=synthetic-sas bash "$root/scripts/upload-runtime.sh" --config "$config" upload)
+grep -q 'spark_sha256:' <<< "$result"
+result=$(AZURE_STORAGE_SAS_TOKEN=synthetic-sas bash "$root/scripts/upload-runtime.sh" --config "$config" sas)
+grep -q 'AES_SPARK_BLOB_URL=' <<< "$result"
+rm tools/python3
 # Stale lock blocks a concurrent writer; missing downloads aren't touched.
 mkdir "$stage/.runtime.lock"
 if download; then echo 'Expected stage lock to block download' >&2; exit 1; fi

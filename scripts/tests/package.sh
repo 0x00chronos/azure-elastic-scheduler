@@ -10,7 +10,7 @@ cp "$root/Makefile" "$root/README.md" "$root/LICENSE" "$root/cluster.example.yam
 cp "$root/docs/design.md" docs/
 cp "$root/scripts/"{package,download-runtime,upload-runtime}.sh scripts/
 cp "$root/scripts/init/"* scripts/init/
-cp "$root/scripts/lib/runtime-config.sh" scripts/lib/
+cp "$root/scripts/lib/runtime-config.sh" "$root/scripts/lib/blob_runtime.py" scripts/lib/
 cp "$root/conf/runtime.example/runtime.conf" conf/runtime.example/
 cp "$root/conf/spark.example/spark-defaults.conf" conf/spark.example/
 
@@ -114,6 +114,7 @@ test ! -e "$dest/conf/spark.example"
 test ! -e "$dest/conf/runtime.example"
 cmp conf/runtime/runtime.conf "$dest/conf/runtime/runtime.conf"
 test -f "$dest/scripts/lib/runtime-config.sh"
+test -f "$dest/scripts/lib/blob_runtime.py"
 test ! -e "$dest/.env"
 test ! -e "$dest/.aes-state"
 grep -qx 'package_mode=deployment' "$dest/BUILD_INFO"
@@ -163,8 +164,7 @@ fi
 test ! -e build-called
 printf 'Package content and CI isolation tests passed.\n'
 
-# Publish creates local runtime archives before accessing Azure. Stub both
-# clients to ensure no network or upload is possible in this regression test.
+# Package creates local runtime archives without Azure access or credentials.
 mkdir -p fake-bin runtime/java/bin runtime/spark/bin runtime/spark/sbin runtime/spark/jars runtime/spark/__MACOSX
 for path in runtime/java/bin/java runtime/spark/bin/spark-submit runtime/spark/sbin/start-master.sh runtime/spark/sbin/start-worker.sh; do
   printf '#!/bin/bash\nexit 0\n' > "$path"
@@ -175,12 +175,10 @@ printf 'regular jar fixture\n' > runtime/spark/jars/custom.jar
 "$FIXTURE_XATTR" runtime/spark/jars/custom.jar
 printf 'legitimate hidden file\n' > runtime/spark/.custom
 for cli in az azcopy; do
-  printf '#!/bin/bash\nexit 1\n' > "fake-bin/$cli"
+  printf '#!/bin/bash\nexit 97\n' > "fake-bin/$cli"
   chmod 0755 "fake-bin/$cli"
 done
-if PATH="$tmp/fake-bin:$PATH" AZURE_STORAGE_KEY=synthetic-key bash scripts/upload-runtime.sh publish fakeaccount runtime runtime; then
-  echo 'Expected stubbed Azure operation to fail' >&2; exit 1
-fi
+PATH="$tmp/fake-bin:$PATH" bash scripts/upload-runtime.sh --config conf/runtime/runtime.conf package runtime
 mkdir extracted-runtime
 for archive in runtime/artifacts/*/*.tar.gz; do
   assert_no_platform_metadata "$archive"

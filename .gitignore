@@ -85,3 +85,7 @@ destroy-plan*.json
 /spark-conf/
 # Retired layout: ignore leftovers from older installations.
 /examples/
+
+# Python standard-library runtime helpers
+__pycache__/
+*.py[cod]

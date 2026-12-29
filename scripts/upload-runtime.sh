@@ -20,7 +20,9 @@ publish: build then upload using configured account/container.
 upload: upload the configured versioned archives (or explicit legacy STAGE_DIR).
 sas: emit fresh shell exports for short-lived, blob-specific read-only URLs.
 
-AZURE_STORAGE_KEY comes from the environment or a private prompt, never config.
+AUTH_MODE=key or sas in runtime config. Provide AZURE_STORAGE_KEY or
+AZURE_STORAGE_SAS_TOKEN via environment/private prompt, never in config.
+Uploads use AzCopy v10; local signing/properties checks use Python 3 stdlib.
 The container must already exist. Existing blobs are never intentionally overwritten.
 USAGE
 }
@@ -52,12 +54,6 @@ case "$mode" in
         ;;
     *) usage >&2; exit 2 ;;
 esac
-case "$cloud" in
-    china) suffix=blob.core.chinacloudapi.cn ;;
-    public) suffix=blob.core.windows.net ;;
-esac
-endpoint="https://$account.$suffix"
-base="$endpoint/$container"
 java_blob="jdk/$jdk_version/linux-amd64/java.tar.gz"
 spark_blob="spark/$spark_version/$revision/linux-amd64/spark.tar.gz"
 # Create deterministic tar archives in a versioned local artifacts directory.
@@ -129,7 +125,7 @@ if [[ "$mode" == package ]]; then
     printf '\n'
     exit 0
 fi
-command -v az >/dev/null || fail 'Azure CLI is required'
+command -v python3 >/dev/null || fail 'Python 3 is required for SAS and Blob properties (no Azure CLI needed)'
 if [[ "$mode" == upload || "$mode" == publish ]]; then
     command -v azcopy >/dev/null || fail 'AzCopy v10 is required'
     if [[ "$mode" == publish ]]; then
@@ -148,85 +144,35 @@ if [[ "$mode" == upload || "$mode" == publish ]]; then
     done
 fi
 
-if [[ -z ${AZURE_STORAGE_KEY:-} ]]; then
-    [[ -r /dev/tty ]] || fail 'Set AZURE_STORAGE_KEY in the environment'
-    read -rs -p 'Storage account key: ' AZURE_STORAGE_KEY </dev/tty
-    printf '\n' >&2
-fi
-[[ -n "$AZURE_STORAGE_KEY" ]] || fail 'Storage account key must not be empty'
-export AZURE_STORAGE_KEY
-unset AZURE_STORAGE_CONNECTION_STRING AZURE_STORAGE_SAS_TOKEN
-trap 'unset AZURE_STORAGE_KEY' EXIT
-# Explicit data-plane endpoint avoids changing the Azure CLI default cloud.
-az_args=(--account-name "$account" --blob-endpoint "$endpoint" --auth-mode key --container-name "$container" --only-show-errors)
-
-expiry() {
-    if date -u -d "+$ttl hours" +'%Y-%m-%dT%H:%MZ' 2>/dev/null; then return; fi
-    date -u -v+"${ttl}"H +'%Y-%m-%dT%H:%MZ'
-}
-make_sas() {
-    local blob=$1 permissions=$2 token until
-    until=$(expiry) || return 1
-    token=$(az storage blob generate-sas "${az_args[@]}" --name "$blob" \
-        --permissions "$permissions" --expiry "$until" --https-only -o tsv) || return 1
-    token=${token#\?}
-    [[ -n "$token" && "$token" == *sig=* && "$token" != *$'\n'* ]] || return 1
-    printf '%s' "$token"
-}
-hash_file() {
-    local file=$1
-    if command -v sha256sum >/dev/null; then
-        sha256sum "$file" | awk '{print $1}'
-    else
-        shasum -a 256 "$file" | awk '{print $1}'
+prompt_secret() {
+    local label=$1 name=$2
+    [[ -t 0 || -r /dev/tty ]] || fail "Set $name in the environment"
+    local value
+    if ! read -rs -p "$label: " value </dev/tty; then
+        fail "Set $name in the environment"
     fi
+    printf '\n' >&2
+    [[ -n "$value" ]] || fail "Missing credential: $name"
+    printf -v "$name" '%s' "$value"
+    export "$name"
 }
-remote_hash() {
-    az storage blob show "${az_args[@]}" --name "$1" --query metadata.sha256 -o tsv
-}
-remote_size() {
-    az storage blob show "${az_args[@]}" --name "$1" --query properties.contentLength -o tsv
-}
-upload_one() {
-    local file=$1 blob=$2 digest size found token actual actual_size
-    digest=$(hash_file "$file") || fail "Cannot calculate SHA256: $file"
-    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || fail 'Unexpected SHA256 output'
-    size=$(wc -c < "$file" | tr -d '[:space:]')
-    found=$(az storage blob exists "${az_args[@]}" --name "$blob" --query exists -o tsv) || fail "Cannot check blob: $blob"
-    case "$found" in
-        true) log "Already exists; validating metadata and size: $blob" ;;
-        false)
-            token=$(make_sas "$blob" rcw) || fail "Unable to generate upload SAS: $blob"
-            log "Uploading: $blob"
-            # Do not provide the account key to azcopy itself; it only needs SAS.
-            ( unset AZURE_STORAGE_KEY; azcopy copy "$file" "$base/$blob?$token" \
-                --overwrite=false --metadata "sha256=$digest" --put-md5 ) >&2 || fail "AzCopy failed: $blob"
-            ;;
-        *) fail "Unexpected blob existence result: $blob" ;;
-    esac
-    actual=$(remote_hash "$blob") || fail "Cannot inspect remote SHA256 metadata: $blob"
-    actual_size=$(remote_size "$blob") || fail "Cannot inspect remote size: $blob"
-    [[ "$actual" == "$digest" && "$actual_size" == "$size" ]] || fail "Existing blob metadata or size differs: $blob; choose a new version/revision"
-    # Content integrity is checked against this SHA256 again on every VM download.
-    log "Ready: $base/$blob"
-    printf '%s' "$digest"
-}
-
-if [[ "$mode" == upload ]]; then
-    java_hash=$(upload_one "$stage/java.tar.gz" "$java_blob")
-    spark_hash=$(upload_one "$stage/spark.tar.gz" "$spark_blob")
-    printf 'spark:\n  java_sha256: "%s"\n  spark_sha256: "%s"\n' "$java_hash" "$spark_hash"
-else
-    # No uploads and no local archives needed for refreshing read access.
-    java_hash=$(remote_hash "$java_blob") || fail "Cannot inspect Java blob"
-    spark_hash=$(remote_hash "$spark_blob") || fail "Cannot inspect Spark blob"
-    [[ "$java_hash" =~ ^[0-9a-f]{64}$ && "$spark_hash" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing SHA256 metadata; upload the runtime first'
-    java_sas=$(make_sas "$java_blob" r) || fail 'Unable to generate Java read SAS'
-    spark_sas=$(make_sas "$spark_blob" r) || fail 'Unable to generate Spark read SAS'
-    # Intended for command substitution; do not tee or save the credentials.
-    printf 'export AES_JAVA_BLOB_URL=%q\n' "$base/$java_blob?$java_sas"
-    printf 'export AES_SPARK_BLOB_URL=%q\n' "$base/$spark_blob?$spark_sas"
-    log "Read-only SAS created for $ttl hour(s)"
-    log "java_sha256=$java_hash"
-    log "spark_sha256=$spark_hash"
-fi
+case "$auth_mode/$mode" in
+    key/*)
+        [[ -n ${AZURE_STORAGE_KEY:-} ]] || prompt_secret 'Storage account key' AZURE_STORAGE_KEY
+        export AZURE_STORAGE_KEY
+        ;;
+    sas/upload)
+        [[ -n ${AZURE_STORAGE_SAS_TOKEN:-} ]] || prompt_secret 'Storage SAS token' AZURE_STORAGE_SAS_TOKEN
+        export AZURE_STORAGE_SAS_TOKEN
+        ;;
+    sas/sas)
+        # An existing upload SAS cannot mint a new, narrower SAS.
+        if [[ -z ${AZURE_STORAGE_READ_SAS_TOKEN:-} && -z ${AZURE_STORAGE_SAS_TOKEN:-} &&
+              -z ${AZURE_JAVA_READ_SAS_TOKEN:-} && -z ${AZURE_SPARK_READ_SAS_TOKEN:-} ]]; then
+            prompt_secret 'Read-only container SAS token (sp=r)' AZURE_STORAGE_READ_SAS_TOKEN
+        fi
+        ;;
+esac
+unset AZURE_STORAGE_CONNECTION_STRING
+exec python3 "$runtime_root/scripts/lib/blob_runtime.py" "$mode" "$account" "$cloud" \
+    "$container" "$ttl" "$auth_mode" "$stage" "$java_blob" "$spark_blob"

@@ -70,6 +70,7 @@ scripts/
   upload-runtime.sh            # 封装、上传及签发 Blob SAS
   package.sh                   # 本地部署包 / CI 模板包
   lib/runtime-config.sh        # 两个运行时脚本共用的配置解析与工作目录校验
+  lib/blob_runtime.py          # 本地 SAS 签发 / Blob 属性校验 / AzCopy 调用
   init/                        # 可选纯 VM 模式的初始化脚本样例
 internal/sparkbootstrap/       # CLI 内嵌的 Spark 安装逻辑，无需单独部署
 ```
@@ -302,12 +303,13 @@ JDK_VERSION=17.0.21.1-1
 SPARK_VERSION=3.5.0
 SPARK_REVISION=v1
 AZURE_CLOUD=china
+AUTH_MODE=key
 STORAGE_ACCOUNT=yourstorageaccount
 STORAGE_CONTAINER=runtime
 SAS_TTL_HOURS=2
 ```
 
-该文件使用字面 `KEY=value`（不要加引号或 shell 表达式）；相对 `STAGE_DIR` 以配置文件所在目录为基准，不受执行目录影响，支持绝对路径及带空格路径。默认保留原来的仓库根目录 `spark-runtime-stage/`（Git 忽略），也可用被忽略的 `runtime-workspaces/` 或仓库外专用目录。禁止把工作目录放进 conf、代码或 dist；自定义仓库内其他路径需自行设 Git 忽略。存储 Key 不写配置文件，由环境变量或私密提示输入。
+该文件使用字面 `KEY=value`（不要加引号或 shell 表达式）；相对 `STAGE_DIR` 以配置文件所在目录为基准，不受执行目录影响，支持绝对路径及带空格路径。默认保留原来的仓库根目录 `spark-runtime-stage/`（Git 忽略），也可用被忽略的 `runtime-workspaces/` 或仓库外专用目录。禁止把工作目录放进 conf、代码或 dist；自定义仓库内其他路径需自行设 Git 忽略。Key 或 SAS token 均不写配置文件，由环境变量或私密提示输入。旧配置没有 AUTH_MODE 时默认 key。
 
 ```text
 <STAGE_DIR>/
@@ -338,8 +340,14 @@ unset runtime_env
 
 重复执行 download 时，已有官方包和 sidecar 会重新核验哈希，若有效则零下载；缺失或校验失败才重新获取，变更 Spark 版本不重下相同 JDK。两套新目录均解压并检查通过才迁移旧工作树至 `backups/reset.*` 并替换；正常失败/中断尽力回滚，保留可恢复备份，不主动清理旧缓存或备份。强制终止后核对工作树及备份再处理残留 `.runtime.lock`。**download 是重置操作**，不会把上次的自定义 JAR 混进新 Spark，日常发布已定制目录仅运行 package/publish。建议把定制 JAR/版本清单独立保存，定期按需清理不再需要的旧备份。
 
-三个脚本阶段统一读取实际配置；如需多套环境，选用 `--config /path/to/runtime.conf`（放在脚本名称之后、子命令之前）或 `RUNTIME_CONFIG`。旧位置参数及旧版本/云环境变量覆盖仍兼容，但推荐只修改配置，避免 upload 与 sas 选错版本。旧工作树没有版本标记时，仅兼容原脚本默认版本并提示先确认；新下载会写入版本标记，打包发现基础版本不一致即拒绝。
+所有运行时阶段统一读取实际配置；如需多套环境，选用 `--config /path/to/runtime.conf`（放在脚本名称之后、子命令之前）或 `RUNTIME_CONFIG`。旧位置参数及旧版本/云环境变量覆盖仍兼容，但推荐只修改配置，避免 upload 与 sas 选错版本。旧工作树没有版本标记时，仅兼容原脚本默认版本并提示先确认；新下载会写入版本标记，打包发现基础版本不一致即拒绝。
 
 `package` / `publish` 使用 GNU tar 和 gzip 确定性打包两个目录，保留原始 `java/`、`spark/` 内容和文件模式（递归排除 macOS 系统元数据）；本地包放到 `<STAGE_DIR>/artifacts/jdk-<jdk-version>-spark-<spark-version>-<revision>/`，不同内容拒绝覆盖，失败后可用相同版本重试。修改 Spark JAR 时先递增配置中的 SPARK_REVISION；Java 的远端路径只由 JDK 版本标识，同一 JDK 版本应保持原始 Java 包不变，不能靠 Spark revision 覆盖不同 Java 包。macOS 使用 Homebrew GNU tar（`gtar`），Linux 使用 GNU tar。确认定制目录不含生产配置、密钥和 keytab。
 
-默认中国区，不改变当前 Azure CLI 云环境；全球区在运行时配置内设置 `AZURE_CLOUD=public`。默认 Blob 路径为 `runtime/jdk/17.0.21.1-1/linux-amd64/java.tar.gz` 和 `runtime/spark/3.5.0/v1/linux-amd64/spark.tar.gz`。同版本仅当远端 SHA256 元数据和长度与本地一致时跳过；不同内容使用新版本，禁止覆盖；不要同时运行多个跨机器上传者；本地工作目录有互斥锁。仅在两个 Blob 都验证完成后更新 cluster.yaml 内的 SHA256；SAS 即将过期时先刷新，再执行 install/create。上传使用单 Blob 短期 `rcw` SAS，初始化使用单 Blob 仅 `r` SAS。上传结果输出 YAML 中的两个 SHA256 值；节点安装再次核验实际内容 SHA256。账户 Key 不写入文件，不传给 AzCopy。请确认 Shared Key 访问已启用，并仅在受信终端、关闭 shell tracing 的情况下执行。脚本依赖 Azure CLI、AzCopy v10（上传阶段）及本地 SHA256 工具。
+默认中国区，全球区在运行时配置内设置 `AZURE_CLOUD=public`。不需要 Azure CLI，也不需要 az login。默认 Blob 路径为 `runtime/jdk/17.0.21.1-1/linux-amd64/java.tar.gz` 和 `runtime/spark/3.5.0/v1/linux-amd64/spark.tar.gz`。同版本仅当远端 SHA256 元数据和长度与本地一致时跳过；不同内容使用新版本，禁止覆盖；不要同时运行多个跨机器上传者；本地工作目录有互斥锁。仅在两个 Blob 都验证完成后更新 cluster.yaml 内的 SHA256；SAS 即将过期时先刷新，再执行 install/create。实际文件传输使用 AzCopy v10；Python 3 标准库完成本地签名及 HTTPS HEAD 属性校验，不需要额外 Python 包。上传结果在两个 Blob 验证成功后输出 YAML 中的两个 SHA256 值，节点安装再次核验实际内容 SHA256。请在受信终端执行，不要开启 shell tracing、把 SAS 记录到配置或共享日志。
+
+#### Blob 认证方式
+
+- **`AUTH_MODE=key`（默认）**：填入存储账户名，执行 `bash scripts/upload-runtime.sh upload` 后按提示输入账户 Key，或通过安全方式预先注入环境变量 `AZURE_STORAGE_KEY`。脚本按 [Azure service SAS 规范](https://learn.microsoft.com/en-us/rest/api/storageservices/create-service-sas) 本地签发限时、单 Blob 的 `rcw` 上传 SAS，Key 不传给 AzCopy。Shared Key 必须由存储账户允许。执行 `sas` 可自动签发两个独立、只读、单 Blob URL。
+- **`AUTH_MODE=sas`**：执行同一命令后按提示输入已获取的 SAS token，或注入 `AZURE_STORAGE_SAS_TOKEN`（可带前导 `?`，不含完整 URL）。推荐目标容器级 SAS，至少含读取和写入权限（推荐 `rcw`），也支持包含 Blob 对象权限的账户 SAS；同一 token 需覆盖两个版本化路径。脚本不修改 SAS 内容或有效期。SAS 本身不能签发新的 SAS，因此 `sas` 命令需另行提供只读 token：优先分别设置 `AZURE_JAVA_READ_SAS_TOKEN` 与 `AZURE_SPARK_READ_SAS_TOKEN`（各自单 Blob、`sp=r`），也可提供专用 runtime 容器的 `AZURE_STORAGE_READ_SAS_TOKEN`（容器级、`sp=r`，该令牌可读取容器内其他 Blob）。具有写权限的 SAS 不允许下发到节点。
+- 如需临时改变认证方式，可设置 `AZURE_STORAGE_AUTH_MODE=sas`（或 key），覆盖当前配置。SAS_TTL_HOURS 仅作用于 Key 本地签发的令牌；传入的 SAS 须在执行期间保持有效。

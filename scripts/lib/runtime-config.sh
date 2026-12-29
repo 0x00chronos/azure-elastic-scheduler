@@ -18,7 +18,7 @@ runtime_load() {
         runtime_fail 'Runtime config missing. Copy conf/runtime.example/runtime.conf to conf/runtime/runtime.conf first.'
     dir="$(cd "$(dirname "$config")" && pwd -P)"
     stage= jdk_version= spark_version= revision=
-    cloud=china account= container=runtime ttl=2
+    cloud=china account= container=runtime ttl=2 auth_mode=key
     while IFS= read -r line || [[ -n "$line" ]]; do
         line=$(runtime_trim "$line")
         [[ -n "$line" && "$line" != \#* ]] || continue
@@ -32,6 +32,7 @@ runtime_load() {
             SPARK_VERSION) spark_version=$value ;;
             SPARK_REVISION) revision=$value ;;
             AZURE_CLOUD) cloud=$value ;;
+            AUTH_MODE) auth_mode=$value ;;
             STORAGE_ACCOUNT) account=$value ;;
             STORAGE_CONTAINER) container=$value ;;
             SAS_TTL_HOURS) ttl=$value ;;
@@ -47,6 +48,7 @@ runtime_load() {
     [[ -z "${SPARK_VERSION:-}" ]] || { spark_version=$SPARK_VERSION; runtime_log 'SPARK_VERSION overridden by environment'; }
     [[ -z "${SPARK_REVISION:-}" ]] || { revision=$SPARK_REVISION; runtime_log 'SPARK_REVISION overridden by environment'; }
     [[ -z "${AZURE_CLOUD:-}" ]] || { cloud=$AZURE_CLOUD; runtime_log 'AZURE_CLOUD overridden by environment'; }
+    [[ -z "${AZURE_STORAGE_AUTH_MODE:-}" ]] || { auth_mode=$AZURE_STORAGE_AUTH_MODE; runtime_log 'AUTH_MODE overridden by environment'; }
     [[ -z "${SAS_TTL_HOURS:-}" ]] || { ttl=$SAS_TTL_HOURS; runtime_log 'SAS_TTL_HOURS overridden by environment'; }
     for value in "$jdk_version" "$spark_version" "$revision"; do
         [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$ ]] || runtime_fail 'Invalid version or revision'
@@ -54,6 +56,7 @@ runtime_load() {
     # Guest installer supports this release family, not arbitrary major versions.
     [[ "$jdk_version" =~ ^17[.][0-9] && "$spark_version" =~ ^3[.]5[.][0-9]+$ ]] ||
         runtime_fail 'Runtime guest supports JDK 17 and Spark 3.5.x'
+    [[ "$auth_mode" == key || "$auth_mode" == sas ]] || runtime_fail 'AUTH_MODE must be key or sas'
     [[ "$cloud" == china || "$cloud" == public ]] || runtime_fail 'AZURE_CLOUD must be china or public'
     [[ "$ttl" =~ ^([1-9]|1[0-9]|2[0-4])$ ]] || runtime_fail 'SAS_TTL_HOURS must be 1-24'
     [[ "$stage" != *$'\n'* && "$stage" != *$'\r'* ]] || runtime_fail 'Invalid STAGE_DIR'
