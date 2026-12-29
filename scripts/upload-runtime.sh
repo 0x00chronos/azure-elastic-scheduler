@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Upload separately prepared Java/Spark archives, or issue fresh read-only URLs.
+# Package and upload customized Java/Spark archives, or issue fresh read-only URLs.
 set +x
 set -euo pipefail
+umask 077
 
 usage() {
     cat <<'USAGE'
 Usage:
-  upload-runtime.sh upload ACCOUNT CONTAINER [STAGE_DIR]
+  upload-runtime.sh publish ACCOUNT CONTAINER [STAGE_DIR]
+  upload-runtime.sh upload  ACCOUNT CONTAINER [STAGE_DIR]
   upload-runtime.sh sas    ACCOUNT CONTAINER
 
 Optional environment:
@@ -17,7 +19,8 @@ Optional environment:
   SPARK_REVISION     v1 (increment for each changed custom package)
   SAS_TTL_HOURS      2 (1-24)
 
-Local archives: STAGE_DIR/java.tar.gz and STAGE_DIR/spark.tar.gz
+publish: package STAGE_DIR/java/ and STAGE_DIR/spark/ then upload.
+upload: use existing STAGE_DIR/java.tar.gz and STAGE_DIR/spark.tar.gz.
 The container must already exist. Existing blobs are never intentionally overwritten.
 The sas command emits shell exports for short-lived, blob-specific read-only URLs.
 USAGE
@@ -30,7 +33,7 @@ if [[ ${1:-} == -h || ${1:-} == --help ]]; then usage; exit 0; fi
 mode=$1 account=$2 container=$3
 stage=${4:-spark-runtime-stage}
 case "$mode" in
-    upload) ;;
+    upload|publish) ;;
     sas) [[ $# -eq 3 ]] || fail 'sas does not take a staging directory' ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -54,9 +57,64 @@ endpoint="https://$account.$suffix"
 base="$endpoint/$container"
 java_blob="jdk/$jdk_version/linux-amd64/java.tar.gz"
 spark_blob="spark/$spark_version/$revision/linux-amd64/spark.tar.gz"
+# Create deterministic tar archives in a versioned local artifacts directory.
+# No source directory or prior archive is overwritten; a changed revision must
+# use a new artifact path. Tar root names java/ and spark/ remain unchanged.
+package_runtime() (
+    set -euo pipefail
+    local src=$1 release work tar_bin component target
+    for component in java spark; do
+        [[ -d "$src/$component" && ! -L "$src/$component" ]] ||
+            fail "Missing directory or unexpected symlink: $src/$component"
+    done
+    [[ -x "$src/java/bin/java" && -x "$src/spark/bin/spark-submit" &&
+       -x "$src/spark/sbin/start-master.sh" && -x "$src/spark/sbin/start-worker.sh" ]] ||
+        fail 'Java/Spark directories do not contain the expected executable files'
+    if command -v gtar >/dev/null; then tar_bin=gtar; else tar_bin=tar; fi
+    [[ "$("$tar_bin" --version)" == *"GNU tar"* ]] ||
+        fail 'publish requires GNU tar (on macOS install gnu-tar)'
+    command -v gzip >/dev/null || fail 'gzip is required'
+    release="$src/artifacts/jdk-$jdk_version-spark-$spark_version-$revision"
+    [[ ! -L "$src/artifacts" && ! -L "$release" ]] || fail 'Unexpected artifact directory symlink'
+    mkdir -p -- "$release"
+    [[ ! -L "$release" ]] || fail "Artifact directory is a symlink: $release"
+    work=$(mktemp -d "$release/.publish.XXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    unset TAR_OPTIONS GZIP
+    export LC_ALL=C
+    for component in java spark; do
+        log "Packaging $src/$component"
+        "$tar_bin" --sort=name --format=posix \
+            --pax-option=delete=atime,delete=ctime,exthdr.name=%d/PaxHeaders/%f \
+            --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C "$src" -cf - "$component" | gzip -n > "$work/$component.tar.gz"
+    done
+    # Inspect both existing paths before publishing either new archive.
+    for component in java spark; do
+        target="$release/$component.tar.gz"
+        if [[ -e "$target" || -L "$target" ]]; then
+            [[ -f "$target" && ! -L "$target" ]] && cmp -s "$target" "$work/$component.tar.gz" ||
+                fail "Existing local artifact differs: $target; increase SPARK_REVISION or change JDK_VERSION"
+        fi
+    done
+    for component in java spark; do
+        target="$release/$component.tar.gz"
+        if [[ ! -e "$target" ]]; then
+            # Exclusive creation even if another process touches the path.
+            ln -- "$work/$component.tar.gz" "$target" || fail "Cannot publish artifact: $target"
+        fi
+        log "Packaged: $target"
+    done
+    printf '%s' "$release"
+)
+
 command -v az >/dev/null || fail 'Azure CLI is required'
-if [[ "$mode" == upload ]]; then
+if [[ "$mode" == upload || "$mode" == publish ]]; then
     command -v azcopy >/dev/null || fail 'AzCopy v10 is required'
+    if [[ "$mode" == publish ]]; then
+        stage=$(package_runtime "$stage")
+        mode=upload
+    fi
     for file in "$stage/java.tar.gz" "$stage/spark.tar.gz"; do
         [[ -f "$file" && -s "$file" ]] || fail "Missing or empty archive: $file"
     done

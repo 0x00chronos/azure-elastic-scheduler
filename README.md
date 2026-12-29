@@ -262,8 +262,11 @@ azure-elastic-scheduler destroy --config "$C" --execute --yes --ack-single-write
 # 手动封装后，在仓库根目录运行（容器应已创建；按提示输入账户 Key）
 bash scripts/upload-runtime.sh upload <storage-account> runtime spark-runtime-stage
 
+# 已完成定制但还没有打包：一键封装和上传（推荐）
+bash scripts/upload-runtime.sh publish <storage-account> runtime spark-runtime-stage
+
 # 自定义 Spark 内容变更后，递增版本；上传和签发 SAS 使用同样的版本
-SPARK_REVISION=v2 bash scripts/upload-runtime.sh upload <storage-account> runtime spark-runtime-stage
+SPARK_REVISION=v2 bash scripts/upload-runtime.sh publish <storage-account> runtime spark-runtime-stage
 
 # 每次创建前刷新只读 URL；仅在受信本地终端使用，不输出、不持久化 SAS
 # 使用实际上传时的 SPARK_REVISION；默认 v1。无需本地 tar 包。
@@ -271,5 +274,7 @@ runtime_env="$(bash scripts/upload-runtime.sh sas <storage-account> runtime)" &&
     eval "$runtime_env"
 unset runtime_env
 ```
+
+`publish` 使用 GNU tar 和 gzip 确定性打包两个目录，保留原始 `java/`、`spark/` 内容和文件模式；本地包放到 `spark-runtime-stage/artifacts/jdk-<jdk-version>-spark-<spark-version>-<revision>/`，不同内容拒绝覆盖，失败后可用相同版本重试。macOS 使用 Homebrew GNU tar（`gtar`），Linux 使用 GNU tar。确认定制目录不含生产配置、密钥和 keytab。
 
 默认中国区，不改变当前 Azure CLI 云环境；全球区使用 `AZURE_CLOUD=public`。默认 Blob 路径为 `runtime/jdk/17.0.21.1-1/linux-amd64/java.tar.gz` 和 `runtime/spark/3.5.0/v1/linux-amd64/spark.tar.gz`。同版本仅当远端 SHA256 元数据和长度与本地一致时跳过；不同内容使用新版本，禁止覆盖；不要同时运行多个上传者。上传使用单 Blob 短期 `rcw` SAS，初始化使用单 Blob 仅 `r` SAS。上传结果输出 YAML 中的两个 SHA256 值；节点安装再次核验实际内容 SHA256。账户 Key 不写入文件，不传给 AzCopy。请确认 Shared Key 访问已启用，并仅在受信终端、关闭 shell tracing 的情况下执行。脚本依赖 Azure CLI、AzCopy v10（上传阶段）及本地 SHA256 工具。
