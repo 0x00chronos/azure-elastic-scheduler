@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"sort"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/config"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v7"
 )
@@ -253,6 +255,25 @@ func (s *Service) diskClient() (*armcompute.DisksClient, error) {
 	return armcompute.NewDisksClient(s.subscription, s.cred, s.options)
 }
 
+// confirmEphemeralReferenceAbsent distinguishes a logical Local OS disk reference
+// from a real independent disk. Permission failures, unrelated 404s and ambiguous
+// transport failures are not evidence of absence. The reference is never deleted.
+func (s *Service) confirmEphemeralReferenceAbsent(ctx context.Context, c config.Config, diskName string) error {
+	disks, err := s.diskClient()
+	if err != nil {
+		return errors.New("construct ephemeral OS disk reference reader failed")
+	}
+	_, err = disks.Get(ctx, c.Azure.ResourceGroup, diskName, nil)
+	if err == nil {
+		return errors.New("ephemeral OS disk reference resolves to an independent managed disk; refusing cleanup")
+	}
+	var response *azcore.ResponseError
+	if errors.As(err, &response) && response.StatusCode == http.StatusNotFound && (strings.EqualFold(response.ErrorCode, "ResourceNotFound") || strings.EqualFold(response.ErrorCode, "DiskNotFound")) {
+		return nil
+	}
+	return safeError("verify ephemeral OS disk reference is absent; cleanup refused", err)
+}
+
 // inspectDeletionTarget derives a manifest solely from the VM's actual references,
 // then corroborates ownership on each referenced resource. Names alone never prove
 // ownership: auto-created managed disks do not inherit the VM's tags.
@@ -280,16 +301,27 @@ func (s *Service) inspectDeletionTarget(ctx context.Context, c config.Config, vm
 	refs := []AssetIdentity{}
 	if osdisk.DiffDiskSettings != nil {
 		// Read actual Azure metadata, never infer ephemeral storage from YAML.
-		// A separate managed resource ID, unknown mode, or Detach semantics
-		// cannot be treated as a local-only disk.
+		// Some Azure VM GET responses include a logical managedDisk.id even
+		// when no independently addressable disk exists. Do not assume its absence:
+		// require the exact owned reference and a definitive disk-specific 404.
 		diff := osdisk.DiffDiskSettings
 		if diff.Option == nil || *diff.Option != armcompute.DiffDiskOptionsLocal ||
-			(osdisk.ManagedDisk != nil && stringValue(osdisk.ManagedDisk.ID) != "") ||
 			(osdisk.DeleteOption != nil && *osdisk.DeleteOption != armcompute.DiskDeleteOptionTypesDelete) ||
 			stringValue(osdisk.Name) != resourceName(identity.Name, "os", identity.Operation) {
 			return DeleteTarget{}, errors.New("ambiguous ephemeral OS disk reference; refusing cleanup")
 		}
 		target.EphemeralOSDisk = true
+		if osdisk.ManagedDisk != nil && stringValue(osdisk.ManagedDisk.ID) != "" {
+			expectedName := resourceName(identity.Name, "os", identity.Operation)
+			expectedID := scaleResourceID(c, "Microsoft.Compute", "disks", expectedName)
+			if !strings.EqualFold(stringValue(osdisk.ManagedDisk.ID), expectedID) || osdisk.Caching == nil || *osdisk.Caching != armcompute.CachingTypesReadOnly || osdisk.DeleteOption == nil || *osdisk.DeleteOption != armcompute.DiskDeleteOptionTypesDelete {
+				return DeleteTarget{}, errors.New("ambiguous ephemeral OS disk reference; refusing cleanup")
+			}
+			if err := s.confirmEphemeralReferenceAbsent(ctx, c, expectedName); err != nil {
+				return DeleteTarget{}, err
+			}
+			target.EphemeralOSDiskReference = expectedID
+		}
 	} else {
 		if osdisk.ManagedDisk == nil || osdisk.DeleteOption == nil || *osdisk.DeleteOption != armcompute.DiskDeleteOptionTypesDetach {
 			return DeleteTarget{}, errors.New("managed OS disk cleanup requires explicit Detach")

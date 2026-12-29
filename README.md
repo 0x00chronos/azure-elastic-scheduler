@@ -128,7 +128,7 @@ os_disk:
 - 在线创建预检读取 `Microsoft.Compute/skus`，验证 `EphemeralOSDiskSupported` 与选定 placement 的容量；不支持时拒绝创建，不回退到普通系统盘。离线 `plan` 不访问 Azure。
 - 系统盘写入非持久化，不支持停止并解除分配再启动；重部署/重建可能丢失系统数据，任务结果应写入外部存储。独立 `data_disks` 仍为托管盘，集群 destroy 时同样删除。
 - 若需要普通托管系统盘，设为 `os_disk: {size_gib: 64, sku: Premium_LRS}`（不设置 `ephemeral` 或明确设为 false，不设置 placement）；已有未配置 ephemeral 的 YAML 保持原有语义。
-- 销毁以 Azure 返回的实际磁盘类型和附件为准，不依赖当前 YAML。清单标识 `ephemeral_os_disk: true`；随 VM 删除临时 OS 盘，不调用独立托管磁盘删除 API。若发现独立 OS 盘 ID 与临时类型冲突，则停止以避免误删。
+- 销毁以 Azure 返回的实际磁盘类型和附件为准，不依赖当前 YAML。清单标识 `ephemeral_os_disk: true`；随 VM 删除临时 OS 盘，不调用独立托管磁盘删除 API。某些 Azure VM 查询会返回临时盘的逻辑 `managedDisk.id`；必须与归属操作生成的精确 ID 一致、ReadOnly + Delete，且磁盘 GET 明确返回 ResourceNotFound/DiskNotFound，才记为 `ephemeral_os_disk_reference`。删除 VM 前后均复查该引用不存在；如果独立盘真实存在、归属冲突或无法确认不存在，停止且不对该引用发起 DELETE。
 
 [Azure Ephemeral OS Disk 官方说明](https://learn.microsoft.com/azure/virtual-machines/ephemeral-os-disks) · [部署说明](https://learn.microsoft.com/azure/virtual-machines/ephemeral-os-disks-deploy)
 

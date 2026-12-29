@@ -155,6 +155,13 @@ func (s *Service) ExecuteScale(ctx context.Context, c config.Config, m config.Ma
 			}
 			return fail(errors.New("VM still exists or was replaced after deletion; refusing asset cleanup"))
 		}
+		if target.EphemeralOSDiskReference != "" {
+			// Its absence was checked immediately before VM DELETE; verify again, but
+			// never delete this logical reference, even if an unexpected resource appears.
+			if err := s.confirmEphemeralReferenceAbsent(ctx, c, resourceName(target.VM.Name, "os", target.VM.Operation)); err != nil {
+				return fail(err)
+			}
+		}
 		if err := complete(); err != nil {
 			return fail(err)
 		}

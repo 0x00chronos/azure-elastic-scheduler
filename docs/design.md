@@ -14,7 +14,7 @@
 
 ## 删除与故障恢复
 
-`destroy --dry-run` / `--plan-out` 生成两个确定目标 0 的 `ScalePlan`，合成带顶层摘要的集群清单，JSON 严格解析、摘要校验并按所选云、订阅、RG、集群、角色比对。真实 apply 必须通过用户显式确认、排空备份承诺、外部单写者及准确摘要。先复查两个角色，再按 Workers → Master 执行。各角色在实际写 API 前再复查 VM 唯一 ID 和附着资产；之后按 VM → 独占托管磁盘/NIC 清理，并逐个确认不存在。临时 OS 盘以实际 Local 模式、生成名称、无独立托管 ID 且无 Detach 行为核验，列入清单但随 VM 删除；不可凭 YAML 推断或对其发起独立磁盘 DELETE。空数据盘列表同样支持。新发现资源、冲突标签、共享或不确定关系、变更清单时停止。
+`destroy --dry-run` / `--plan-out` 生成两个确定目标 0 的 `ScalePlan`，合成带顶层摘要的集群清单，JSON 严格解析、摘要校验并按所选云、订阅、RG、集群、角色比对。真实 apply 必须通过用户显式确认、排空备份承诺、外部单写者及准确摘要。先复查两个角色，再按 Workers → Master 执行。各角色在实际写 API 前再复查 VM 唯一 ID 和附着资产；之后按 VM → 独占托管磁盘/NIC 清理，并逐个确认不存在。临时 OS 盘以实际 Local 模式、生成名称且无 Detach 行为核验；若 ARM 返回逻辑 managedDisk.id，则补查 ReadOnly + Delete、精确归属 ID 与磁盘 GET 明确 ResourceNotFound/DiskNotFound，前后复核无独立资源。列入清单但随 VM 删除；不可凭 YAML 推断或对其发起独立磁盘 DELETE。空数据盘列表同样支持。新发现资源、冲突标签、共享或不确定关系、变更清单时停止。
 
 已有范围锁与 scale journal 在每个角色变更前持久化精确清单/恢复记录；完成则归档，不确定则保留 pending 并阻断下一次写操作。若 Master 创建后 Worker 创建失败，Master 可能仍存在；不自动回滚，用户先根据记录核查真实状态。不尝试推断孤立资源身份。部分失败可能残留 VM、NIC 或磁盘，确认无在途请求及身份后由人工恢复。跨两个角色非原子事务，Azure SDK 的 DELETE 无条件删除保障，必须保证外部单写者。在线 read-only 预览防御策略阻断非 GET/HEAD 的 ARM 访问，不写本地恢复目录（用户指定计划文件除外）。
 

@@ -55,10 +55,13 @@ type AssetIdentity struct {
 	UniqueID string `json:"unique_id"`
 }
 type DeleteTarget struct {
-	VM              VMIdentity      `json:"vm"`
-	EphemeralOSDisk bool            `json:"ephemeral_os_disk,omitempty"`
-	Disks           []AssetIdentity `json:"disks"`
-	NICs            []AssetIdentity `json:"nics"`
+	VM              VMIdentity `json:"vm"`
+	EphemeralOSDisk bool       `json:"ephemeral_os_disk,omitempty"`
+	// Some ARM VM responses expose a logical disk ID for a Local OS disk.
+	// This reference is verified absent as a separate disk and is never a delete target.
+	EphemeralOSDiskReference string          `json:"ephemeral_os_disk_reference,omitempty"`
+	Disks                    []AssetIdentity `json:"disks"`
+	NICs                     []AssetIdentity `json:"nics"`
 }
 
 func (p *ScalePlan) Seal() error {

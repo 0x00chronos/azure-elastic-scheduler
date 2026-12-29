@@ -187,3 +187,115 @@ func TestCreateEphemeralChecksSKUAndSendsLocalOS(t *testing.T) {
 		}
 	}
 }
+
+// Mirrors Azure VM GET with Local + ResourceDisk + standard managedDisk metadata,
+// but the exact logical disk ID returns ResourceNotFound from the disk endpoint.
+func ephemeralReferenceWorld(t *testing.T, data bool) (*scaleWorld, string) {
+	t.Helper()
+	w := ephemeralWorld(t, data)
+	os := objectProps(w.vm(1))["storageProfile"].(map[string]any)["osDisk"].(map[string]any)
+	id := scaleResourceID(shrinkConfig(0), "Microsoft.Compute", "disks", os["name"].(string))
+	os["managedDisk"] = map[string]any{"id": id, "storageAccountType": "Standard_LRS"}
+	os["deleteOption"] = "Delete"
+	return w, id
+}
+
+func TestEphemeralLogicalReferenceOnlyReadsDisk(t *testing.T) {
+	for _, data := range []bool{false, true} {
+		w, id := ephemeralReferenceWorld(t, data)
+		c := shrinkConfig(0)
+		p := mustScalePlan(t, w, c, config.Material{})
+		expected := 0
+		if data {
+			expected = 2
+		}
+		if len(p.Delete) != 1 || !p.Delete[0].EphemeralOSDisk || p.Delete[0].EphemeralOSDiskReference != id || len(p.Delete[0].Disks) != expected {
+			t.Fatalf("invalid plan: %+v", p)
+		}
+		result, err := w.service.ExecuteScale(context.Background(), c, config.Material{}, p, scaleApprove(p))
+		if err != nil || !result.Complete || len(w.resources) != 0 || len(w.mutations()) != 2+expected {
+			t.Fatalf("cleanup failed: %+v, %v; left %d", result, err, len(w.resources))
+		}
+		reads := 0
+		for _, r := range w.requests {
+			if strings.EqualFold(r.path, id) {
+				if r.method != "GET" {
+					t.Fatal("logical reference must never be mutated")
+				}
+				reads++
+			}
+		}
+		if reads < 4 {
+			t.Fatalf("expected plan/recheck/pre/post deletion verification, got %d", reads)
+		}
+	}
+}
+
+func TestEphemeralLogicalReferenceRejectsActualDiskOrUncertainAbsence(t *testing.T) {
+	for _, kind := range []string{"exists", "forbidden", "wrong404", "foreign", "wrongCaching", "missingDelete", "detach"} {
+		t.Run(kind, func(t *testing.T) {
+			w, id := ephemeralReferenceWorld(t, false)
+			os := objectProps(w.vm(1))["storageProfile"].(map[string]any)["osDisk"].(map[string]any)
+			switch kind {
+			case "exists":
+				w.resources[strings.ToLower(id)] = map[string]any{"id": id, "name": os["name"], "properties": map[string]any{"diskState": "Unattached"}}
+			case "forbidden", "wrong404":
+				w.hook = func(r *http.Request, _ int) (*http.Response, error, bool) {
+					if r.Method == "GET" && strings.EqualFold(r.URL.Path, id) {
+						if kind == "forbidden" {
+							return jsonResponse(r, 403, `{"error":{"code":"AuthorizationFailed"}}`), nil, true
+						}
+						return jsonResponse(r, 404, `{"error":{"code":"ResourceGroupNotFound"}}`), nil, true
+					}
+					return nil, nil, false
+				}
+			case "foreign":
+				os["managedDisk"].(map[string]any)["id"] = "/subscriptions/other/resourceGroups/foreign/providers/Microsoft.Compute/disks/device"
+			case "wrongCaching":
+				os["caching"] = "ReadWrite"
+			case "missingDelete":
+				delete(os, "deleteOption")
+			case "detach":
+				os["deleteOption"] = "Detach"
+			}
+			if _, err := w.service.PlanScale(context.Background(), shrinkConfig(0), config.Material{}); err == nil || len(w.mutations()) != 0 {
+				t.Fatalf("accepted %s: %v", kind, err)
+			}
+		})
+	}
+}
+
+func TestEphemeralLogicalReferenceRechecksImmediatelyBeforeVMDelete(t *testing.T) {
+	w, id := ephemeralReferenceWorld(t, false)
+	c := shrinkConfig(0)
+	p := mustScalePlan(t, w, c, config.Material{})
+	// First GET occurred in plan. Second in ExecuteScale's fresh plan. Third
+	// immediately precedes VM DELETE, and must detect a now-present disk.
+	w.hook = func(r *http.Request, count int) (*http.Response, error, bool) {
+		if r.Method == "GET" && strings.EqualFold(r.URL.Path, id) && count >= 3 {
+			return jsonResponse(r, 200, `{"properties":{"diskState":"Unattached"}}`), nil, true
+		}
+		return nil, nil, false
+	}
+	if _, err := w.service.ExecuteScale(context.Background(), c, config.Material{}, p, scaleApprove(p)); err == nil || len(w.mutations()) != 0 {
+		t.Fatalf("late disk change allowed deletion: %v", err)
+	}
+}
+
+func TestEphemeralLogicalReferenceUnexpectedPostDeleteResourceIsNotDeleted(t *testing.T) {
+	w, id := ephemeralReferenceWorld(t, false)
+	c := shrinkConfig(0)
+	p := mustScalePlan(t, w, c, config.Material{})
+	// A real disk appearing after the VM is gone is not an owned cleanup target.
+	w.hook = func(r *http.Request, count int) (*http.Response, error, bool) {
+		if r.Method == "GET" && strings.EqualFold(r.URL.Path, id) && count >= 4 {
+			return jsonResponse(r, 200, `{"properties":{"diskState":"Unattached"}}`), nil, true
+		}
+		return nil, nil, false
+	}
+	result, err := w.service.ExecuteScale(context.Background(), c, config.Material{}, p, scaleApprove(p))
+	mutations := w.mutations()
+	if err == nil || result.Complete || len(mutations) != 1 || mutations[0].method != "DELETE" || !strings.Contains(strings.ToLower(mutations[0].path), "/virtualmachines/") {
+		t.Fatalf("unexpected cleanup after logical reference became real: %+v %v", result, err)
+	}
+}
