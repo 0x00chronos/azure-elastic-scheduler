@@ -122,7 +122,7 @@ fi
 install -m 0644 scripts/init/cloud-init.yaml "$pkg/scripts/init/"
 install -m 0755 scripts/init/master.sh scripts/init/worker.sh scripts/init/vm-bootstrap.sh "$pkg/scripts/init/"
 install -m 0755 scripts/download-runtime.sh scripts/upload-runtime.sh "$pkg/scripts/"
-install -m 0644 scripts/lib/runtime-config.sh scripts/lib/blob_runtime.py "$pkg/scripts/lib/"
+install -m 0644 scripts/lib/runtime-config.sh "$pkg/scripts/lib/"
 
 # Only the explicit configuration paths above are included; never copy state, logs or environment files from the repository root.
 commit="${GITHUB_SHA:-}"

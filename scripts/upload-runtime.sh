@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package and upload customized Java/Spark archives, or issue fresh read-only URLs.
+# Package and upload customized Java/Spark archives using AzCopy v10.
 set +x
 set -euo pipefail
 umask 077
@@ -12,17 +12,16 @@ Usage:
   upload-runtime.sh [--config FILE] package [STAGE_DIR]
   upload-runtime.sh [--config FILE] publish [ACCOUNT CONTAINER [STAGE_DIR]]
   upload-runtime.sh [--config FILE] upload  [ACCOUNT CONTAINER [STAGE_DIR]]
-  upload-runtime.sh [--config FILE] sas     [ACCOUNT CONTAINER]
 
 Default config: conf/runtime/runtime.conf (or RUNTIME_CONFIG).
 package: build local versioned Java/Spark archives only; no Azure access.
 publish: build then upload using configured account/container.
 upload: upload the configured versioned archives (or explicit legacy STAGE_DIR).
-sas: emit fresh shell exports for short-lived, blob-specific read-only URLs.
 
 AUTH_MODE=key or sas in runtime config. Provide AZURE_STORAGE_KEY or
 AZURE_STORAGE_SAS_TOKEN via environment/private prompt, never in config.
-Uploads use AzCopy v10; local signing/properties checks use Python 3 stdlib.
+SAS: native Blob endpoint. Key: native ADLS Gen2 DFS endpoint (HNS required).
+No Python, Azure CLI, or SAS generation.
 The container must already exist. Existing blobs are never intentionally overwritten.
 USAGE
 }
@@ -41,12 +40,11 @@ case "$mode" in
         [[ $# -le 1 ]] || { usage >&2; exit 2; }
         if [[ $# -eq 1 ]]; then stage=$1; explicit_stage=true; fi
         ;;
-    publish|upload|sas)
+    publish|upload)
         case $# in
             0) ;;
             2) account=$1; container=$2 ;;
-            3) [[ "$mode" != sas ]] || fail 'sas does not take a staging directory'
-               account=$1; container=$2; stage=$3; explicit_stage=true ;;
+            3) account=$1; container=$2; stage=$3; explicit_stage=true ;;
             *) usage >&2; exit 2 ;;
         esac
         [[ "$account" =~ ^[a-z0-9]{3,24}$ ]] || fail 'Set STORAGE_ACCOUNT in runtime config or specify account and container'
@@ -119,30 +117,26 @@ package_runtime() (
     printf '%s' "$release"
 )
 
-if [[ "$mode" != sas ]]; then runtime_stage no; fi
+runtime_stage no
 if [[ "$mode" == package ]]; then
     package_runtime "$stage"
     printf '\n'
     exit 0
 fi
-command -v python3 >/dev/null || fail 'Python 3 is required for SAS and Blob properties (no Azure CLI needed)'
-if [[ "$mode" == upload || "$mode" == publish ]]; then
-    command -v azcopy >/dev/null || fail 'AzCopy v10 is required'
-    if [[ "$mode" == publish ]]; then
-        stage=$(package_runtime "$stage")
-        mode=upload
-    elif [[ "$explicit_stage" == false ]]; then
-        versioned="$stage/artifacts/jdk-$jdk_version-spark-$spark_version-$revision"
-        if [[ -e "$versioned" || -L "$versioned" ]]; then
-            [[ -d "$versioned" && ! -L "$versioned" && ! -L "$stage/artifacts" ]] ||
-                fail 'Unexpected versioned artifact directory type'
-            stage=$versioned
-        fi
+command -v azcopy >/dev/null || fail 'AzCopy v10 is required'
+if [[ "$mode" == publish ]]; then
+    stage=$(package_runtime "$stage")
+elif [[ "$explicit_stage" == false ]]; then
+    versioned="$stage/artifacts/jdk-$jdk_version-spark-$spark_version-$revision"
+    if [[ -e "$versioned" || -L "$versioned" ]]; then
+        [[ -d "$versioned" && ! -L "$versioned" && ! -L "$stage/artifacts" ]] ||
+            fail 'Unexpected versioned artifact directory type'
+        stage=$versioned
     fi
-    for file in "$stage/java.tar.gz" "$stage/spark.tar.gz"; do
-        [[ -f "$file" && ! -L "$file" && -s "$file" ]] || fail "Missing or unsafe archive: $file"
-    done
 fi
+for file in "$stage/java.tar.gz" "$stage/spark.tar.gz"; do
+    [[ -f "$file" && ! -L "$file" && -s "$file" ]] || fail "Missing or unsafe archive: $file"
+done
 
 prompt_secret() {
     local label=$1 name=$2
@@ -156,23 +150,61 @@ prompt_secret() {
     printf -v "$name" '%s' "$value"
     export "$name"
 }
-case "$auth_mode/$mode" in
-    key/*)
+# AzCopy Blob uploads support SAS/OAuth, not raw Shared Key.
+# Native ADLS Gen2 (BlobFS) still supports ACCOUNT_NAME/ACCOUNT_KEY.
+case "$cloud" in
+    china) suffix=core.chinacloudapi.cn ;;
+    public) suffix=core.windows.net ;;
+esac
+unset AZURE_STORAGE_CONNECTION_STRING ACCOUNT_NAME ACCOUNT_KEY
+case "$auth_mode" in
+    key)
         [[ -n ${AZURE_STORAGE_KEY:-} ]] || prompt_secret 'Storage account key' AZURE_STORAGE_KEY
-        export AZURE_STORAGE_KEY
+        account_key=$AZURE_STORAGE_KEY
+        unset AZURE_STORAGE_KEY AZURE_STORAGE_SAS_TOKEN
+        endpoint="https://$account.dfs.$suffix/$container"
+        from_to=LocalBlobFS
+        query=
+        log 'Key mode requires ADLS Gen2 (hierarchical namespace); AzCopy Shared Key for DFS is deprecated upstream.'
         ;;
-    sas/upload)
+    sas)
         [[ -n ${AZURE_STORAGE_SAS_TOKEN:-} ]] || prompt_secret 'Storage SAS token' AZURE_STORAGE_SAS_TOKEN
-        export AZURE_STORAGE_SAS_TOKEN
-        ;;
-    sas/sas)
-        # An existing upload SAS cannot mint a new, narrower SAS.
-        if [[ -z ${AZURE_STORAGE_READ_SAS_TOKEN:-} && -z ${AZURE_STORAGE_SAS_TOKEN:-} &&
-              -z ${AZURE_JAVA_READ_SAS_TOKEN:-} && -z ${AZURE_SPARK_READ_SAS_TOKEN:-} ]]; then
-            prompt_secret 'Read-only container SAS token (sp=r)' AZURE_STORAGE_READ_SAS_TOKEN
-        fi
+        token=${AZURE_STORAGE_SAS_TOKEN#\?}
+        [[ "$token" != *$'\n'* && "$token" != *$'\r'* && "$token" != *' '* &&
+           "$token" != *'?'* && "$token" != *'#'* && "&$token" == *'&sig='* ]] ||
+            fail 'Provide a SAS query token with sig, not a full URL'
+        unset AZURE_STORAGE_KEY AZURE_STORAGE_SAS_TOKEN
+        endpoint="https://$account.blob.$suffix/$container"
+        from_to=LocalBlob
+        query="?$token"
         ;;
 esac
-unset AZURE_STORAGE_CONNECTION_STRING
-exec python3 "$runtime_root/scripts/lib/blob_runtime.py" "$mode" "$account" "$cloud" \
-    "$container" "$ttl" "$auth_mode" "$stage" "$java_blob" "$spark_blob"
+
+hash_archive() {
+    if command -v sha256sum >/dev/null; then
+        sha256sum -- "$1" | awk '{print $1}'
+    else
+        shasum -a 256 -- "$1" | awk '{print $1}'
+    fi
+}
+# Only the versioned targets are addressed. AzCopy skips existing blobs;
+# without an extra remote read, a skipped object's SHA256 is not verified.
+upload_archive() {
+    local source=$1 blob=$2 sha=$3
+    local -a args=(copy "$source" "$endpoint/$blob$query"
+        "--from-to=$from_to" --overwrite=false --check-length=true
+        "--metadata=sha256=$sha" --put-md5=true --log-level=NONE)
+    log "Uploading $blob"
+    if [[ "$auth_mode" == key ]]; then
+        ACCOUNT_NAME="$account" ACCOUNT_KEY="$account_key" azcopy "${args[@]}" >&2
+    else
+        # Keep AzCopy's progress but redact signatures if it prints a URL.
+        azcopy "${args[@]}" 2>&1 | sed -E 's/([?&]sig=)[^&[:space:]"]+/\1[REDACTED]/g' >&2
+    fi
+}
+java_sha=$(hash_archive "$stage/java.tar.gz")
+spark_sha=$(hash_archive "$stage/spark.tar.gz")
+upload_archive "$stage/java.tar.gz" "$java_blob" "$java_sha"
+upload_archive "$stage/spark.tar.gz" "$spark_blob" "$spark_sha"
+log 'AzCopy finished. Existing targets may have been skipped; printed SHA256 values are LOCAL, not a remote verification.'
+printf 'spark:\n  java_sha256: "%s"\n  spark_sha256: "%s"\n' "$java_sha" "$spark_sha"

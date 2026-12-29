@@ -10,7 +10,7 @@ cp "$root/Makefile" "$root/README.md" "$root/LICENSE" "$root/cluster.example.yam
 cp "$root/docs/design.md" docs/
 cp "$root/scripts/"{package,download-runtime,upload-runtime}.sh scripts/
 cp "$root/scripts/init/"* scripts/init/
-cp "$root/scripts/lib/runtime-config.sh" "$root/scripts/lib/blob_runtime.py" scripts/lib/
+cp "$root/scripts/lib/runtime-config.sh" scripts/lib/
 cp "$root/conf/runtime.example/runtime.conf" conf/runtime.example/
 cp "$root/conf/spark.example/spark-defaults.conf" conf/spark.example/
 
@@ -114,7 +114,7 @@ test ! -e "$dest/conf/spark.example"
 test ! -e "$dest/conf/runtime.example"
 cmp conf/runtime/runtime.conf "$dest/conf/runtime/runtime.conf"
 test -f "$dest/scripts/lib/runtime-config.sh"
-test -f "$dest/scripts/lib/blob_runtime.py"
+test ! -e "$dest/scripts/lib/blob_runtime.py"
 test ! -e "$dest/.env"
 test ! -e "$dest/.aes-state"
 grep -qx 'package_mode=deployment' "$dest/BUILD_INFO"

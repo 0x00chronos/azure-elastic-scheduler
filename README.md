@@ -67,10 +67,9 @@ conf/
   init/                        # 本地自定义 VM 初始化材料（Git 忽略）
 scripts/
   download-runtime.sh          # 下载、校验与解压 JDK/Spark
-  upload-runtime.sh            # 封装、上传及签发 Blob SAS
+  upload-runtime.sh            # 封装、使用 AzCopy 上传
   package.sh                   # 本地部署包 / CI 模板包
   lib/runtime-config.sh        # 两个运行时脚本共用的配置解析与工作目录校验
-  lib/blob_runtime.py          # 本地 SAS 签发 / Blob 属性校验 / AzCopy 调用
   init/                        # 可选纯 VM 模式的初始化脚本样例
 internal/sparkbootstrap/       # CLI 内嵌的 Spark 安装逻辑，无需单独部署
 ```
@@ -303,13 +302,12 @@ JDK_VERSION=17.0.21.1-1
 SPARK_VERSION=3.5.0
 SPARK_REVISION=v1
 AZURE_CLOUD=china
-AUTH_MODE=key
+AUTH_MODE=sas
 STORAGE_ACCOUNT=yourstorageaccount
 STORAGE_CONTAINER=runtime
-SAS_TTL_HOURS=2
 ```
 
-该文件使用字面 `KEY=value`（不要加引号或 shell 表达式）；相对 `STAGE_DIR` 以配置文件所在目录为基准，不受执行目录影响，支持绝对路径及带空格路径。默认保留原来的仓库根目录 `spark-runtime-stage/`（Git 忽略），也可用被忽略的 `runtime-workspaces/` 或仓库外专用目录。禁止把工作目录放进 conf、代码或 dist；自定义仓库内其他路径需自行设 Git 忽略。Key 或 SAS token 均不写配置文件，由环境变量或私密提示输入。旧配置没有 AUTH_MODE 时默认 key。
+该文件使用字面 `KEY=value`（不要加引号或 shell 表达式）；相对 `STAGE_DIR` 以配置文件所在目录为基准，不受执行目录影响，支持绝对路径及带空格路径。默认保留原来的仓库根目录 `spark-runtime-stage/`（Git 忽略），也可用被忽略的 `runtime-workspaces/` 或仓库外专用目录。禁止把工作目录放进 conf、代码或 dist；自定义仓库内其他路径需自行设 Git 忽略。Key 或 SAS token 均不写配置文件，由环境变量或私密提示输入。没有 AUTH_MODE 时默认 sas；旧配置中的 SAS_TTL_HOURS 忽略。
 
 ```text
 <STAGE_DIR>/
@@ -332,22 +330,23 @@ bash scripts/upload-runtime.sh upload
 # B. 已完成定制，一键打包并上传
 bash scripts/upload-runtime.sh publish
 
-# 每次创建前刷新只读 URL；无需本地 tar 包或工作目录
-runtime_env="$(bash scripts/upload-runtime.sh sas)" &&
-    eval "$runtime_env"
-unset runtime_env
+# 安装前，通过私密输入提供已有的节点下载 URL（上传脚本不生成 SAS）。
+read -rs -p 'Java Blob URL: ' AES_JAVA_BLOB_URL; echo
+read -rs -p 'Spark Blob URL: ' AES_SPARK_BLOB_URL; echo
+export AES_JAVA_BLOB_URL AES_SPARK_BLOB_URL
 ```
 
 重复执行 download 时，已有官方包和 sidecar 会重新核验哈希，若有效则零下载；缺失或校验失败才重新获取，变更 Spark 版本不重下相同 JDK。两套新目录均解压并检查通过才迁移旧工作树至 `backups/reset.*` 并替换；正常失败/中断尽力回滚，保留可恢复备份，不主动清理旧缓存或备份。强制终止后核对工作树及备份再处理残留 `.runtime.lock`。**download 是重置操作**，不会把上次的自定义 JAR 混进新 Spark，日常发布已定制目录仅运行 package/publish。建议把定制 JAR/版本清单独立保存，定期按需清理不再需要的旧备份。
 
-所有运行时阶段统一读取实际配置；如需多套环境，选用 `--config /path/to/runtime.conf`（放在脚本名称之后、子命令之前）或 `RUNTIME_CONFIG`。旧位置参数及旧版本/云环境变量覆盖仍兼容，但推荐只修改配置，避免 upload 与 sas 选错版本。旧工作树没有版本标记时，仅兼容原脚本默认版本并提示先确认；新下载会写入版本标记，打包发现基础版本不一致即拒绝。
+所有运行时阶段统一读取实际配置；如需多套环境，选用 `--config /path/to/runtime.conf`（放在脚本名称之后、子命令之前）或 `RUNTIME_CONFIG`。旧位置参数及旧版本/云环境变量覆盖仍兼容，但推荐只修改配置，避免封装与上传选错版本。旧工作树没有版本标记时，仅兼容原脚本默认版本并提示先确认；新下载会写入版本标记，打包发现基础版本不一致即拒绝。
 
 `package` / `publish` 使用 GNU tar 和 gzip 确定性打包两个目录，保留原始 `java/`、`spark/` 内容和文件模式（递归排除 macOS 系统元数据）；本地包放到 `<STAGE_DIR>/artifacts/jdk-<jdk-version>-spark-<spark-version>-<revision>/`，不同内容拒绝覆盖，失败后可用相同版本重试。修改 Spark JAR 时先递增配置中的 SPARK_REVISION；Java 的远端路径只由 JDK 版本标识，同一 JDK 版本应保持原始 Java 包不变，不能靠 Spark revision 覆盖不同 Java 包。macOS 使用 Homebrew GNU tar（`gtar`），Linux 使用 GNU tar。确认定制目录不含生产配置、密钥和 keytab。
 
-默认中国区，全球区在运行时配置内设置 `AZURE_CLOUD=public`。不需要 Azure CLI，也不需要 az login。默认 Blob 路径为 `runtime/jdk/17.0.21.1-1/linux-amd64/java.tar.gz` 和 `runtime/spark/3.5.0/v1/linux-amd64/spark.tar.gz`。同版本仅当远端 SHA256 元数据和长度与本地一致时跳过；不同内容使用新版本，禁止覆盖；不要同时运行多个跨机器上传者；本地工作目录有互斥锁。仅在两个 Blob 都验证完成后更新 cluster.yaml 内的 SHA256；SAS 即将过期时先刷新，再执行 install/create。实际文件传输使用 AzCopy v10；Python 3 标准库完成本地签名及 HTTPS HEAD 属性校验，不需要额外 Python 包。上传结果在两个 Blob 验证成功后输出 YAML 中的两个 SHA256 值，节点安装再次核验实际内容 SHA256。请在受信终端执行，不要开启 shell tracing、把 SAS 记录到配置或共享日志。
+默认中国区，全球区在运行时配置内设置 `AZURE_CLOUD=public`。上传仅依赖 Bash、AzCopy v10 与系统 SHA256 工具，不需要 Python、Azure CLI 或 az login。默认对象路径为 `runtime/jdk/17.0.21.1-1/linux-amd64/java.tar.gz` 和 `runtime/spark/3.5.0/v1/linux-amd64/spark.tar.gz`，容器须预先存在。AzCopy 使用 `--overwrite=false` 跳过已经存在的对象；不再额外查询远端属性或签发 SAS。所有传输成功后输出**本地** SHA256 供 YAML 使用；若 AzCopy 跳过已有对象，须确认其内容对应当前版本，不同内容应另建版本。节点安装时仍校验实际下载内容的 SHA256。请在受信终端执行，不要开启 shell tracing、把 SAS 记录到配置或共享日志。
 
 #### Blob 认证方式
 
-- **`AUTH_MODE=key`（默认）**：填入存储账户名，执行 `bash scripts/upload-runtime.sh upload` 后按提示输入账户 Key，或通过安全方式预先注入环境变量 `AZURE_STORAGE_KEY`。脚本按 [Azure service SAS 规范](https://learn.microsoft.com/en-us/rest/api/storageservices/create-service-sas) 本地签发限时、单 Blob 的 `rcw` 上传 SAS，Key 不传给 AzCopy。Shared Key 必须由存储账户允许。执行 `sas` 可自动签发两个独立、只读、单 Blob URL。
-- **`AUTH_MODE=sas`**：执行同一命令后按提示输入已获取的 SAS token，或注入 `AZURE_STORAGE_SAS_TOKEN`（可带前导 `?`，不含完整 URL）。推荐目标容器级 SAS，至少含读取和写入权限（推荐 `rcw`），也支持包含 Blob 对象权限的账户 SAS；同一 token 需覆盖两个版本化路径。脚本不修改 SAS 内容或有效期。SAS 本身不能签发新的 SAS，因此 `sas` 命令需另行提供只读 token：优先分别设置 `AZURE_JAVA_READ_SAS_TOKEN` 与 `AZURE_SPARK_READ_SAS_TOKEN`（各自单 Blob、`sp=r`），也可提供专用 runtime 容器的 `AZURE_STORAGE_READ_SAS_TOKEN`（容器级、`sp=r`，该令牌可读取容器内其他 Blob）。具有写权限的 SAS 不允许下发到节点。
-- 如需临时改变认证方式，可设置 `AZURE_STORAGE_AUTH_MODE=sas`（或 key），覆盖当前配置。SAS_TTL_HOURS 仅作用于 Key 本地签发的令牌；传入的 SAS 须在执行期间保持有效。
+- **`AUTH_MODE=sas`（默认）**：适用于普通 Blob 或 ADLS Gen2，执行 `bash scripts/upload-runtime.sh upload` 后按提示输入已获取的 SAS token，或私密注入 `AZURE_STORAGE_SAS_TOKEN`（可带前导 `?`，不含完整 URL）。脚本原样传递 SAS 给 AzCopy，同一 token 需允许两个目标对象上传（建议容器级 rcw）。脚本不修改 SAS 权限或有效期。
+- **`AUTH_MODE=key`**：仅适用于启用分层命名空间 (HNS) 的 ADLS Gen2 存储账户，使 Shared Key 认证可用。执行同一命令后私密输入 Storage Account Key，或注入 `AZURE_STORAGE_KEY`；脚本直接向 AzCopy 提供 `ACCOUNT_NAME` / `ACCOUNT_KEY`，使用 DFS endpoint 和 `LocalBlobFS`。AzCopy v10 的 [普通 Blob 不支持原生 Shared Key](https://github.com/Azure/azure-storage-azcopy#supported-operations)，DFS Shared Key 也已标记弃用；普通 Blob 请使用 SAS，未来 AzCopy 移除该方式后 Key 模式同样需改用 SAS。
+- 可临时设置 `AZURE_STORAGE_AUTH_MODE=sas` 或 `key` 覆盖当前配置。中国区 endpoint 为 `*.blob.core.chinacloudapi.cn`（SAS）或 `*.dfs.core.chinacloudapi.cn`（Key），全球区为 `*.core.windows.net`。
+- 不再提供 `sas` 子命令。节点下载由现有 `AES_JAVA_BLOB_URL` / `AES_SPARK_BLOB_URL` 提供预先取得的 HTTPS 下载地址；上传 Key 或 SAS 不会自动下发到节点。建议下载 URL 仅含读取权限，按需自行管理，不写入 Git 或部署包。

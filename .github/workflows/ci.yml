@@ -38,7 +38,6 @@ jobs:
         run: |
           bash scripts/tests/package.sh
           bash scripts/tests/runtime.sh
-          python3 -B scripts/tests/test_blob_runtime.py
       - name: Check module files are tidy
         run: |
           go mod tidy
@@ -95,7 +94,7 @@ jobs:
           test ! -e conf/runtime
           test -f conf/runtime.example/runtime.conf
           test -f scripts/lib/runtime-config.sh
-          test -f scripts/lib/blob_runtime.py
+          test ! -e scripts/lib/blob_runtime.py
           cp cluster.example.yaml cluster.yaml
           mkdir -p conf/ssh conf/spark
           cp conf/spark.example/spark-defaults.conf conf/spark/

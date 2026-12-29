@@ -111,43 +111,69 @@ test -f "$stage/spark/jars/prior.jar"
 grep -qx 'SPARK_VERSION=3.5.1' "$stage/.runtime-versions"
 test ! -e "$stage/.runtime.lock"
 rm tools/mv
-# Confirm SAS and upload use the configured destination and chosen revision.
+# AzCopy-only upload routes both archives; nothing generates SAS.
 artifact=$(pack)
-# Exercise the shell entry point's routing and credentials in both modes.
-# The actual Python helper is tested separately with mocked HEAD/AzCopy.
-cat > tools/python3 <<'PYMOCK'
+cat > tools/python3 <<'NO_PYTHON'
+#!/bin/bash
+exit 97
+NO_PYTHON
+cat > tools/az <<'NO_AZ'
+#!/bin/bash
+exit 97
+NO_AZ
+cat > tools/azcopy <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "${1##*/}" == blob_runtime.py && "$3" == fakeaccount && "$4" == china && "$5" == runtime && "$6" == 2 ]]
-[[ "$9" == jdk/17.0.21.1-1/linux-amd64/java.tar.gz && "${10}" == spark/3.5.1/v1/linux-amd64/spark.tar.gz ]]
-case "$7" in
-    key) [[ "$AZURE_STORAGE_KEY" == synthetic-key ]] ;;
-    sas) [[ "$AZURE_STORAGE_SAS_TOKEN" == synthetic-sas ]] ;;
+[[ "$1" == copy && -f "$2" && -s "$2" ]]
+[[ -z ${AZURE_STORAGE_KEY:-} && -z ${AZURE_STORAGE_SAS_TOKEN:-} ]]
+case "${2##*/}" in
+    java.tar.gz) blob=jdk/17.0.21.1-1/linux-amd64/java.tar.gz ;;
+    spark.tar.gz) blob=spark/3.5.1/v1/linux-amd64/spark.tar.gz ;;
     *) exit 4 ;;
 esac
-case "$2" in
-    upload)
-        test -f "$8/java.tar.gz"
-        test -f "$8/spark.tar.gz"
-        printf 'spark:\n  java_sha256: fixture\n  spark_sha256: fixture\n'
+case "$3" in
+    https://fakeaccount.dfs.core.chinacloudapi.cn/runtime/"$blob")
+        [[ "$ACCOUNT_NAME" == fakeaccount && "$ACCOUNT_KEY" == synthetic-key && "$4" == --from-to=LocalBlobFS ]]
         ;;
-    sas) printf 'export AES_JAVA_BLOB_URL=fixture\nexport AES_SPARK_BLOB_URL=fixture\n' ;;
+    "https://fakeaccount.blob.core.chinacloudapi.cn/runtime/$blob?sv=fixture&sp=rw&sig=synthetic")
+        [[ -z ${ACCOUNT_NAME:-} && -z ${ACCOUNT_KEY:-} && "$4" == --from-to=LocalBlob ]]
+        # Exercise redaction on an intentionally echoed synthetic URL.
+        printf '%s\n' "$3"
+        ;;
     *) exit 5 ;;
 esac
-PYMOCK
-chmod 0755 tools/python3
-printf '#!/bin/bash\nexit 97\n' > tools/azcopy
-chmod 0755 tools/azcopy
-result=$(AZURE_STORAGE_KEY=synthetic-key bash "$root/scripts/upload-runtime.sh" --config "$config" upload)
-grep -q 'java_sha256:' <<< "$result"
-result=$(AZURE_STORAGE_KEY=synthetic-key bash "$root/scripts/upload-runtime.sh" --config "$config" sas)
-grep -q 'AES_JAVA_BLOB_URL=' <<< "$result"
-printf '\nAUTH_MODE=sas\n' >> "$config"
-result=$(AZURE_STORAGE_SAS_TOKEN=synthetic-sas bash "$root/scripts/upload-runtime.sh" --config "$config" upload)
-grep -q 'spark_sha256:' <<< "$result"
-result=$(AZURE_STORAGE_SAS_TOKEN=synthetic-sas bash "$root/scripts/upload-runtime.sh" --config "$config" sas)
-grep -q 'AES_SPARK_BLOB_URL=' <<< "$result"
-rm tools/python3
+[[ "$5" == --overwrite=false && "$6" == --check-length=true &&
+   "$7" == "--metadata=sha256=$(if command -v sha256sum >/dev/null; then sha256sum "$2"; else shasum -a 256 "$2"; fi | awk '{print $1}')" &&
+   "$8" == --put-md5=true && "$9" == --log-level=NONE ]]
+printf '%s\n' "$blob" >> "$AZCOPY_CALLS"
+[[ ${FAIL_UPLOAD:-} != yes ]]
+MOCK
+chmod 0755 tools/python3 tools/az tools/azcopy
+export AZCOPY_CALLS="$tmp/azcopy.calls"
+upload() { bash "$root/scripts/upload-runtime.sh" --config "$config" upload; }
+result=$(AZURE_STORAGE_AUTH_MODE=key AZURE_STORAGE_KEY=synthetic-key upload)
+grep -Fq "java_sha256: \"$(hash 256 "$artifact/java.tar.gz")\"" <<< "$result"
+test "$(wc -l < "$AZCOPY_CALLS" | tr -d ' ')" = 2
+: > "$AZCOPY_CALLS"
+result=$(AZURE_STORAGE_SAS_TOKEN='?sv=fixture&sp=rw&sig=synthetic' upload 2>sas.log)
+grep -Fq "spark_sha256: \"$(hash 256 "$artifact/spark.tar.gz")\"" <<< "$result"
+test "$(wc -l < "$AZCOPY_CALLS" | tr -d ' ')" = 2
+grep -Fq 'sig=[REDACTED]' sas.log
+! grep -Fq 'sig=synthetic' sas.log
+: > "$AZCOPY_CALLS"
+if AZURE_STORAGE_SAS_TOKEN='https://not-a-token.example/?sig=synthetic' upload; then
+    echo 'Expected malformed SAS to fail' >&2; exit 1
+fi
+test ! -s "$AZCOPY_CALLS"
+if FAIL_UPLOAD=yes AZURE_STORAGE_SAS_TOKEN='sv=fixture&sp=rw&sig=synthetic' upload >failed.out; then
+    echo 'Expected failed AzCopy invocation to fail upload' >&2; exit 1
+fi
+test ! -s failed.out
+test "$(wc -l < "$AZCOPY_CALLS" | tr -d ' ')" = 1
+if bash "$root/scripts/upload-runtime.sh" --config "$config" sas; then
+    echo 'Expected removed SAS generation command to fail' >&2; exit 1
+fi
+rm tools/python3 tools/az tools/azcopy
 # Stale lock blocks a concurrent writer; missing downloads aren't touched.
 mkdir "$stage/.runtime.lock"
 if download; then echo 'Expected stage lock to block download' >&2; exit 1; fi
