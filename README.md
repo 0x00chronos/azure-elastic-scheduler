@@ -40,12 +40,16 @@ cd "${archive%.tar.gz}"
 
 压缩包自带 CLI、README、LICENSE、设计文档、唯一标准集群模板、Spark 配置模板、可选 VM 初始化脚本及运行时工具及 BUILD_INFO（构建版本、提交、目标平台、Go 版本）；不打包用户本地配置、密钥、状态或日志。macOS 二进制是 CLI 而非签名的 App。GitHub Actions Artifacts 不是永久 GitHub Releases。
 
-本地可显式指定目标平台复现打包，默认使用当前 Go 目标平台：
+本地默认构建**实际部署包**（不是模板包），可以显式指定目标平台：
 
 ```bash
 make package TARGET_OS=linux TARGET_ARCH=amd64 VERSION=dev
 # 产物位于 dist/
 ```
+
+部署包保留当前根目录 `cluster.yaml` 和整个本地 `conf/` 的相对路径（排除 `conf/spark.example/`），包含实际 Spark/Hadoop 配置、SSH 密钥、自定义初始化材料；不含 `cluster.example.yaml`、Spark 配置模板、旧 examples、仓库根目录的环境文件、状态及运行时 staging。缺少实际 YAML 或本地 conf 时，打包会在编译前报错。绝对路径或 conf 之外的自定义文件需自行迁移到包内并修改路径。配置文件中的秘密不会被自动传到 GitHub；部署包本身可能含私钥、keytab 或其他敏感配置，归档及校验文件权限为 0600，解压后的实际配置仅允许所有者访问。请仅通过受控渠道交付给获授权的调度服务器。
+
+CI 仍显式使用 `make package-template`，只收录模板，不收录任何本地配置。需要纯模板包时也可在本地使用该目标。两个目标采用相同命名规则，请通过不同 VERSION 区分部署包及模板包。
 
 ## 2. 集群配置（一个 YAML）
 
@@ -62,7 +66,7 @@ conf/
 scripts/
   download-runtime.sh          # 下载、校验与解压 JDK/Spark
   upload-runtime.sh            # 封装、上传及签发 Blob SAS
-  package.sh                   # CLI 二进制发行包
+  package.sh                   # 本地部署包 / CI 模板包
   init/                        # 可选纯 VM 模式的初始化脚本样例
 internal/sparkbootstrap/       # CLI 内嵌的 Spark 安装逻辑，无需单独部署
 ```

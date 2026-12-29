@@ -34,6 +34,8 @@ jobs:
           go mod verify
       - name: Check formatting, vet, race tests, and build
         run: make check
+      - name: Verify deployment and template package contents
+        run: bash scripts/tests/package.sh
       - name: Check module files are tidy
         run: |
           go mod tidy
@@ -67,7 +69,7 @@ jobs:
         shell: bash
         run: |
           version="${GITHUB_SHA:0:12}"
-          make package VERSION="$version" TARGET_OS="$TARGET_OS" TARGET_ARCH="$TARGET_ARCH"
+          make package-template VERSION="$version" TARGET_OS="$TARGET_OS" TARGET_ARCH="$TARGET_ARCH"
           archive="azure-elastic-scheduler-${version}-${TARGET_OS}-${TARGET_ARCH}.tar.gz"
           (cd dist && sha256sum -c "$archive.sha256")
           tar -tzf "dist/$archive"
@@ -84,6 +86,9 @@ jobs:
           tar -xzf "dist/$ARCHIVE" -C "$tmp"
           cd "$tmp/$PACKAGE_NAME"
           ./bin/azure-elastic-scheduler --help
+          test ! -e cluster.yaml
+          test ! -e conf/ssh
+          test ! -e conf/spark
           cp cluster.example.yaml cluster.yaml
           mkdir -p conf/ssh conf/spark
           cp conf/spark.example/spark-defaults.conf conf/spark/

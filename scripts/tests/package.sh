@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Exercise package contents with a stub compiler; no real Go build or cloud access.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+mkdir -p scripts/init conf/spark.example docs
+cp "$root/Makefile" "$root/README.md" "$root/LICENSE" "$root/cluster.example.yaml" .
+cp "$root/docs/design.md" docs/
+cp "$root/scripts/"{package,download-runtime,upload-runtime}.sh scripts/
+cp "$root/scripts/init/"* scripts/init/
+cp "$root/conf/spark.example/spark-defaults.conf" conf/spark.example/
+
+cat > fake-go <<'GO'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  build)
+    touch build-called
+    while (( $# )); do
+      if [[ "$1" == -o ]]; then
+        printf 'stub compiler output\n' > "$2"
+        exit 0
+      fi
+      shift
+    done
+    exit 2
+    ;;
+  version) echo 'go version stub' ;;
+  *) exit 2 ;;
+esac
+GO
+chmod 0755 fake-go
+
+package() {
+  GITHUB_ACTIONS=false make "$@" GO="$tmp/fake-go" TARGET_OS=linux TARGET_ARCH=amd64
+}
+# Missing deployment inputs must fail before compilation.
+if package package VERSION=missing; then
+  echo 'Expected missing deployment inputs to fail' >&2; exit 1
+fi
+test ! -e build-called
+
+printf 'local configuration\n' > cluster.yaml
+if package package VERSION=missing-conf; then
+  echo 'Expected template-only conf to fail' >&2; exit 1
+fi
+test ! -e build-called
+
+mkdir -p conf/spark conf/ssh conf/init
+printf 'local Spark settings\n' > conf/spark/spark-defaults.conf
+printf '<configuration/>\n' > conf/spark/core-site.xml
+printf 'synthetic key fixture\n' > conf/ssh/id_ed25519
+printf 'synthetic public key fixture\n' > conf/ssh/id_ed25519.pub
+printf '#!/bin/bash\nexit 0\n' > conf/init/custom.sh
+chmod 0755 conf/init/custom.sh
+printf 'never package root environment\n' > .env
+mkdir .aes-state
+printf 'never package state\n' > .aes-state/state.json
+
+package package VERSION=local
+name=azure-elastic-scheduler-local-linux-amd64
+mkdir extracted
+tar -xzf "dist/$name.tar.gz" -C extracted
+dest="extracted/$name"
+cmp cluster.yaml "$dest/cluster.yaml"
+cmp conf/spark/core-site.xml "$dest/conf/spark/core-site.xml"
+cmp conf/spark/spark-defaults.conf "$dest/conf/spark/spark-defaults.conf"
+cmp conf/ssh/id_ed25519 "$dest/conf/ssh/id_ed25519"
+cmp conf/ssh/id_ed25519.pub "$dest/conf/ssh/id_ed25519.pub"
+cmp conf/init/custom.sh "$dest/conf/init/custom.sh"
+test -x "$dest/conf/init/custom.sh"
+test ! -e "$dest/cluster.example.yaml"
+test ! -e "$dest/conf/spark.example"
+test ! -e "$dest/.env"
+test ! -e "$dest/.aes-state"
+grep -qx 'package_mode=deployment' "$dest/BUILD_INFO"
+# Check archive and extracted configuration have no group/other permissions.
+for path in "dist/$name.tar.gz" "dist/$name.tar.gz.sha256" "$dest/cluster.yaml" "$dest/conf/ssh/id_ed25519"; do
+  # All individual group/other bits must be clear.
+  test -z "$(find "$path" \( -perm -0040 -o -perm -0020 -o -perm -0010 -o -perm -0004 -o -perm -0002 -o -perm -0001 \))"
+done
+(cd dist && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$name.tar.gz.sha256"; else shasum -a 256 -c "$name.tar.gz.sha256"; fi)
+
+# CI must never include local configuration even on a populated workspace.
+GITHUB_ACTIONS=true make package-template GO="$tmp/fake-go" TARGET_OS=linux TARGET_ARCH=amd64 VERSION=ci
+name=azure-elastic-scheduler-ci-linux-amd64
+tar -xzf "dist/$name.tar.gz" -C extracted
+dest="extracted/$name"
+test -f "$dest/cluster.example.yaml"
+test -f "$dest/conf/spark.example/spark-defaults.conf"
+test ! -e "$dest/cluster.yaml"
+test ! -e "$dest/conf/ssh"
+test ! -e "$dest/conf/spark"
+test ! -e "$dest/conf/init"
+grep -qx 'package_mode=template' "$dest/BUILD_INFO"
+
+rm build-called
+if GITHUB_ACTIONS=true make package GO="$tmp/fake-go" TARGET_OS=linux TARGET_ARCH=amd64 VERSION=blocked; then
+  echo 'Expected CI deployment packaging to fail' >&2; exit 1
+fi
+test ! -e build-called
+ln -s ../../.env conf/spark/linked-env
+if package package VERSION=linked; then
+  echo 'Expected linked config to fail' >&2; exit 1
+fi
+test ! -e build-called
+printf 'Package content and CI isolation tests passed.\n'

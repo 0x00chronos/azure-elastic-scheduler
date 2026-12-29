@@ -4,14 +4,17 @@ TARGET_OS ?= $(shell $(GO) env GOOS)
 TARGET_ARCH ?= $(shell $(GO) env GOARCH)
 VERSION ?= dev
 
-.PHONY: build package test vet fmt fmt-check check clean
+.PHONY: build package package-template test vet fmt fmt-check check clean
 
 build:
 	mkdir -p bin
 	$(GO) build -trimpath -o $(BINARY) ./cmd/azure-elastic-scheduler
 
 package:
-	GO="$(GO)" bash scripts/package.sh "$(TARGET_OS)" "$(TARGET_ARCH)" "$(VERSION)"
+	GO="$(GO)" bash scripts/package.sh "$(TARGET_OS)" "$(TARGET_ARCH)" "$(VERSION)" deployment
+
+package-template:
+	GO="$(GO)" bash scripts/package.sh "$(TARGET_OS)" "$(TARGET_ARCH)" "$(VERSION)" template
 
 test:
 	$(GO) test -race ./...
