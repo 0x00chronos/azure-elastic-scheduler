@@ -47,7 +47,7 @@ make package TARGET_OS=linux TARGET_ARCH=amd64 VERSION=dev
 # 产物位于 dist/
 ```
 
-部署包保留当前根目录 `cluster.yaml` 和整个本地 `conf/` 的相对路径（排除 `conf/spark.example/`、`conf/runtime.example/`），包含实际 Spark/Hadoop 配置、`conf/runtime/runtime.conf`、SSH 密钥、自定义初始化材料；不含 `cluster.example.yaml`、Spark 配置模板、旧 examples、仓库根目录的环境文件、状态及运行时 staging。打包递归过滤 macOS 的 `.DS_Store`、`._*`、`__MACOSX/`、`.AppleDouble/` 等系统元数据，保留其他正常隐藏配置，不修改本地文件。缺少实际 YAML、本地 conf 或有效的 `conf/runtime/runtime.conf` 时，打包会在编译前报错。即使只部署已有的运行时，也需复制一次运行时配置模板（不会执行下载）。绝对路径或 conf 之外的自定义文件需自行迁移到包内并修改路径。配置文件中的秘密不会被自动传到 GitHub；部署包本身可能含私钥、keytab 或其他敏感配置，归档及校验文件权限为 0600，解压后的实际配置仅允许所有者访问。请仅通过受控渠道交付给获授权的调度服务器。
+部署包保留当前根目录 `cluster.yaml` 和整个本地 `conf/` 的相对路径（排除 `conf/spark.example/`、`conf/runtime.example/`），包含实际 Spark/Hadoop 配置、`conf/runtime/runtime.conf`、SSH 密钥、自定义初始化材料；不含 `cluster.example.yaml`、Spark 配置模板、旧 examples、仓库根目录的环境文件、状态及运行时 staging。打包递归过滤 macOS 的 `.DS_Store`、`._*`、`__MACOSX/`、`.AppleDouble/` 等系统元数据，同时禁用 tar 的扩展属性、ACL 与平台文件标记，避免 Linux 解压出现 `LIBARCHIVE.xattr.com.apple.provenance` 等 PAX 警告；保留正常配置、权限及可执行位，不修改本地文件。缺少实际 YAML、本地 conf 或有效的 `conf/runtime/runtime.conf` 时，打包会在编译前报错。即使只部署已有的运行时，也需复制一次运行时配置模板（不会执行下载）。绝对路径或 conf 之外的自定义文件需自行迁移到包内并修改路径。配置文件中的秘密不会被自动传到 GitHub；部署包本身可能含私钥、keytab 或其他敏感配置，归档及校验文件权限为 0600，解压后的实际配置仅允许所有者访问。请仅通过受控渠道交付给获授权的调度服务器。
 
 CI 仍显式使用 `make package-template`，只收录模板，不收录任何本地配置。需要纯模板包时也可在本地使用该目标。两个目标采用相同命名规则，请通过不同 VERSION 区分部署包及模板包。
 

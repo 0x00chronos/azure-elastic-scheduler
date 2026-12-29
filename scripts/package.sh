@@ -23,6 +23,19 @@ umask 077
 # Suppress macOS tar's automatically generated AppleDouble metadata.
 export COPYFILE_DISABLE=1
 unset TAR_OPTIONS GZIP
+# COPYFILE_DISABLE handles AppleDouble files but not libarchive PAX xattrs
+# (e.g. com.apple.provenance). Suppress filesystem-specific metadata both
+# during config staging and on the final archive, without changing file modes.
+tar_bin=tar
+if command -v gtar >/dev/null; then tar_bin=gtar; fi
+case "$("$tar_bin" --version)" in
+  *"GNU tar"*) tar_metadata=(--no-xattrs --no-acls --no-selinux) ;;
+  *bsdtar*|*libarchive*)
+    tar_metadata=(--no-xattrs --no-acls --no-fflags)
+    if [[ "$(uname -s)" == Darwin ]]; then tar_metadata+=(--no-mac-metadata); fi
+    ;;
+  *) echo "Unsupported tar implementation; use GNU tar or bsdtar." >&2; exit 2 ;;
+esac
 mac_metadata=(.DS_Store '._*' __MACOSX .AppleDouble .Spotlight-V100 .Trashes .fseventsd .TemporaryItems .DocumentRevisions-V100 .VolumeIcon.icns .LSOverride)
 mac_excludes=()
 mac_find_match=(-name "${mac_metadata[0]}")
@@ -96,7 +109,7 @@ install -m 0644 README.md LICENSE "$pkg/"
 install -m 0644 docs/design.md "$pkg/docs/"
 if [[ "$mode" == deployment ]]; then
   install -m 0600 cluster.yaml "$pkg/"
-  tar "${mac_excludes[@]}" -cf - "${local_conf[@]}" | tar -xpf - -C "$pkg"
+  "$tar_bin" "${tar_metadata[@]}" "${mac_excludes[@]}" -cf - "${local_conf[@]}" | "$tar_bin" "${tar_metadata[@]}" -xpf - -C "$pkg"
   # Keep executable init scripts executable, but only allow the owner to
   # access packaged config (including SSH private keys).
   chmod -R go-rwx "$pkg/conf"
@@ -127,7 +140,7 @@ if [[ ! "$commit" =~ ^[0-9a-fA-F]{40}$ ]]; then commit="unknown"; fi
 } > "$pkg/BUILD_INFO"
 
 archive="$name.tar.gz"
-tar "${mac_excludes[@]}" -C "$stage" -czf "$stage/$archive" "$name"
+"$tar_bin" "${tar_metadata[@]}" "${mac_excludes[@]}" -C "$stage" -czf "$stage/$archive" "$name"
 (
   cd "$stage"
   if command -v sha256sum >/dev/null 2>&1; then

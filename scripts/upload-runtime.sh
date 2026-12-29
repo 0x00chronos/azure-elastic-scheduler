@@ -88,8 +88,8 @@ package_runtime() (
     [[ ! -L "$release" ]] || fail "Artifact directory is a symlink: $release"
     work=$(mktemp -d "$release/.publish.XXXXXX")
     unset TAR_OPTIONS GZIP
-    # GNU tar ignores xattrs by default; exclude existing Finder metadata
-    # without filtering legitimate hidden runtime files.
+    # Explicitly disable platform metadata as well as Finder files; do not
+    # filter legitimate hidden runtime files.
     export LC_ALL=C COPYFILE_DISABLE=1
     local pattern
     local -a mac_metadata=(.DS_Store '._*' __MACOSX .AppleDouble .Spotlight-V100 .Trashes .fseventsd .TemporaryItems .DocumentRevisions-V100 .VolumeIcon.icns .LSOverride)
@@ -99,7 +99,7 @@ package_runtime() (
     done
     for component in java spark; do
         log "Packaging $src/$component"
-        "$tar_bin" "${mac_excludes[@]}" --sort=name --format=posix \
+        "$tar_bin" --no-xattrs --no-acls --no-selinux "${mac_excludes[@]}" --sort=name --format=posix \
             --pax-option=delete=atime,delete=ctime,exthdr.name=%d/PaxHeaders/%f \
             --mtime=@0 --owner=0 --group=0 --numeric-owner \
             -C "$src" -cf - "$component" | gzip -n > "$work/$component.tar.gz"

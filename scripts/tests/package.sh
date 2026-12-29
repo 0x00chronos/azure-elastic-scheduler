@@ -14,6 +14,24 @@ cp "$root/scripts/lib/runtime-config.sh" scripts/lib/
 cp "$root/conf/runtime.example/runtime.conf" conf/runtime.example/
 cp "$root/conf/spark.example/spark-defaults.conf" conf/spark.example/
 
+# Add benign fixture xattrs to both the source config and the stub build output.
+# The latter checks the final tar operation, not just config staging.
+cat > fixture-xattr <<'PYATTR'
+#!/usr/bin/env python3
+import os, subprocess, sys
+path = sys.argv[1]
+try:
+    if sys.platform == "darwin":
+        subprocess.run(["xattr", "-w", "com.example.aes.fixture", "fixture", path], check=True)
+    elif hasattr(os, "setxattr"):
+        os.setxattr(path, b"user.aes-fixture", b"fixture")
+except OSError as e:
+    # Some temporary filesystems do not support extended attributes.
+    print(f"Fixture xattr unavailable: {e}", file=sys.stderr)
+PYATTR
+chmod 0755 fixture-xattr
+export FIXTURE_XATTR="$tmp/fixture-xattr"
+
 cat > fake-go <<'GO'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -23,6 +41,7 @@ case "$1" in
     while (( $# )); do
       if [[ "$1" == -o ]]; then
         printf 'stub compiler output\n' > "$2"
+        "$FIXTURE_XATTR" "$2"
         exit 0
       fi
       shift
@@ -60,6 +79,7 @@ touch conf/spark/__MACOSX/junk conf/init/.AppleDouble/junk
 ln -s /not-a-real-file conf/spark/._link
 printf 'legitimate hidden config\n' > conf/init/.custom
 printf '<configuration/>\n' > conf/spark/core-site.xml
+"$FIXTURE_XATTR" conf/spark/core-site.xml
 printf 'synthetic key fixture\n' > conf/ssh/id_ed25519
 printf 'synthetic public key fixture\n' > conf/ssh/id_ed25519.pub
 printf '#!/bin/bash\nexit 0\n' > conf/init/custom.sh
@@ -97,6 +117,17 @@ test -f "$dest/scripts/lib/runtime-config.sh"
 test ! -e "$dest/.env"
 test ! -e "$dest/.aes-state"
 grep -qx 'package_mode=deployment' "$dest/BUILD_INFO"
+assert_no_platform_metadata() {
+  python3 - "$1" <<'PYTAR'
+import sys, tarfile
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    for member in archive:
+        for key in member.pax_headers:
+            if any(token in key.lower() for token in ("xattr", "acl", "fflags", "mac.metadata")):
+                raise SystemExit(f"Unexpected platform-specific PAX header: {key}")
+PYTAR
+}
+assert_no_platform_metadata "dist/$name.tar.gz"
 # Check archive and extracted configuration have no group/other permissions.
 for path in "dist/$name.tar.gz" "dist/$name.tar.gz.sha256" "$dest/cluster.yaml" "$dest/conf/ssh/id_ed25519"; do
   # All individual group/other bits must be clear.
@@ -118,6 +149,7 @@ test ! -e "$dest/conf/init"
 test ! -e "$dest/conf/runtime"
 test -f "$dest/conf/runtime.example/runtime.conf"
 grep -qx 'package_mode=template' "$dest/BUILD_INFO"
+assert_no_platform_metadata "dist/$name.tar.gz"
 
 rm build-called
 if GITHUB_ACTIONS=true make package GO="$tmp/fake-go" TARGET_OS=linux TARGET_ARCH=amd64 VERSION=blocked; then
@@ -140,6 +172,7 @@ for path in runtime/java/bin/java runtime/spark/bin/spark-submit runtime/spark/s
 done
 touch runtime/java/.DS_Store runtime/java/bin/._java runtime/spark/jars/.DS_Store runtime/spark/__MACOSX/junk
 printf 'regular jar fixture\n' > runtime/spark/jars/custom.jar
+"$FIXTURE_XATTR" runtime/spark/jars/custom.jar
 printf 'legitimate hidden file\n' > runtime/spark/.custom
 for cli in az azcopy; do
   printf '#!/bin/bash\nexit 1\n' > "fake-bin/$cli"
@@ -150,6 +183,7 @@ if PATH="$tmp/fake-bin:$PATH" AZURE_STORAGE_KEY=synthetic-key bash scripts/uploa
 fi
 mkdir extracted-runtime
 for archive in runtime/artifacts/*/*.tar.gz; do
+  assert_no_platform_metadata "$archive"
   tar -xzf "$archive" -C extracted-runtime
 done
 test -x extracted-runtime/java/bin/java
