@@ -35,7 +35,7 @@ install -m 0644 examples/cluster.yaml examples/cluster-target.yaml examples/clus
 install -m 0755 examples/master-init.sh examples/worker-init.sh "$pkg/examples/"
 mkdir -p "$pkg/examples/spark-conf" "$pkg/scripts"
 install -m 0644 examples/spark-conf/spark-defaults.conf "$pkg/examples/spark-conf/"
-install -m 0755 scripts/download-runtime.sh "$pkg/scripts/"
+install -m 0755 scripts/download-runtime.sh scripts/upload-runtime.sh "$pkg/scripts/"
 
 # Do not package caller-specific YAML, keys, credentials, logs, or state.
 commit="${GITHUB_SHA:-}"

@@ -232,7 +232,7 @@ auth:
 
 使用 `examples/cluster-spark.yaml`（或在现有 v2 配置加入 `spark`，移除两角色的 `init_script_file`、`init_script`、`custom_data_file`）。未配置 `spark` 时保留原纯基础设施模式。此模式不进行 Spark 作业编排。
 
-1. Linux 调度机执行 `bash scripts/download-runtime.sh`。脚本只下载校验官方 Microsoft OpenJDK 17 和 Spark 3.5.0 Hadoop 3/Scala 2.12。不封装、不上传；自行调整 `spark-runtime-stage/spark/`（JAR 等），然后在 staging 目录执行 `tar -czf java.tar.gz java; tar -czf spark.tar.gz spark; sha256sum java.tar.gz spark.tar.gz`。上传到私有 Blob，填入最终 SHA256。Java 17 是 Spark 3.5.0 官方支持的最高 Java 主版本；Spark 3.5.0 本身是老版本，需评估补丁风险。
+1. Linux 调度机执行 `bash scripts/download-runtime.sh`。脚本只下载校验官方 Microsoft OpenJDK 17 和 Spark 3.5.0 Hadoop 3/Scala 2.12。不封装、不上传；自行调整 `spark-runtime-stage/spark/`（JAR 等），然后在 staging 目录执行 `tar -czf java.tar.gz java; tar -czf spark.tar.gz spark; sha256sum java.tar.gz spark.tar.gz`。通过下方 `scripts/upload-runtime.sh` 上传到私有 Blob，填入最终 SHA256。Java 17 是 Spark 3.5.0 官方支持的最高 Java 主版本；Spark 3.5.0 本身是老版本，需评估补丁风险。
 2. 配置 `spark.config_dir`（相对 YAML 或绝对路径），放入自己的 `core-site.xml`、`hdfs-site.xml`、`hive-site.xml`、`spark-defaults.conf`、`spark-env.sh` 等平面普通文件；不要提交生产配置和密钥。`spark-env.sh` 不应覆盖 CLI 约定的 JAVA_HOME、SPARK_HOME、SPARK_PID_DIR、SPARK_IDENT_STRING 和 Master RPC/UI 端口。提供两个角色公共 SSH 公钥匹配的本地专用无口令私钥（0600），节点管理员需支持 `sudo -n`，不要开放 root SSH。
 3. 在运行 `install` 或 `create` 前，将两个仅限单 Blob、短效只读 HTTPS SAS URL 设置为 `AES_JAVA_BLOB_URL`、`AES_SPARK_BLOB_URL` 环境变量。不要提交到 Git、写入 YAML 或命令历史。CLI 经 SSH stdin 将地址交给节点下载，不放入 ARM custom data、计划或输出。要求节点能访问 Blob、调度机能访问节点私网 SSH、各节点互通 Spark 端口。若不允许 TOFU，预先验证并登记 VM 的 SSH host key；默认示例显式接受首次连接，之后拒绝变化。known-hosts 文件在 `--state-dir` 下，以 scope key 命名，host alias 为 `aes-` 加 SHA256(ARM ID + NUL + VM unique ID)。仅在受信私网使用 TOFU，首连仍不具备独立主机身份验证。受信用户才可访问 Spark RPC/UI，Spark 认证/网络 ACL 由部署者配置。
 
@@ -255,3 +255,21 @@ azure-elastic-scheduler destroy --config "$C" --execute --yes --ack-single-write
 ```
 
 `destroy --execute` 单次调用保存并展示新清单，要求输入集群名，确认后重新校验身份、磁盘、网卡，按 Worker → Master 销毁。旧的 `--plan-out` / `--apply-plan` 流程仍然有效。CLI 不会自发销毁失败的创建。分阶段/全流程均不自动回收、重启、覆盖已有不同指纹的运行时或配置；如果 guest 阶段失败，看 `/var/log/spark-init.log` 及 Spark 日志，在相同状态目录继续指定阶段。ARM 不确定失败仍保留原恢复 journal 并阻止后续写操作。JDK/Spark 解包固定到 `/opt/java` 和 `/opt/spark`；root 安装并管理启动，默认使用无登录权限的 spark 服务账户运行 JVM/Executor（`spark.run_as_root: true` 可显式使用 root，仅适用于完全受信单租户；提交的 Spark 代码会继承 Worker 身份，root Worker 意味着任意提交代码以 root 执行）。共享服务账户不是多租户安全隔离，需限制受信提交者，禁用未使用的 REST 提交接口。环境写入 `/etc/profile.d/spark.sh`。实际 Spark 可用性只在所有指定 Worker ALIVE 后报告；不代表 Hadoop/Job 作业或网络 ACL 已验收。Ephemeral OS Disk 不持久化任务结果。`verify` 是实际联机检查，不执行作业。`status` 不连接 guest。包文件必须来自自己可信的构建，SHA256 不证明来源真实性。下载脚本的签名/发布渠道可另外核实。
+
+### 上传运行时包与生成只读 SAS
+
+```bash
+# 手动封装后，在仓库根目录运行（容器应已创建；按提示输入账户 Key）
+bash scripts/upload-runtime.sh upload <storage-account> runtime spark-runtime-stage
+
+# 自定义 Spark 内容变更后，递增版本；上传和签发 SAS 使用同样的版本
+SPARK_REVISION=v2 bash scripts/upload-runtime.sh upload <storage-account> runtime spark-runtime-stage
+
+# 每次创建前刷新只读 URL；仅在受信本地终端使用，不输出、不持久化 SAS
+# 使用实际上传时的 SPARK_REVISION；默认 v1。无需本地 tar 包。
+runtime_env="$(bash scripts/upload-runtime.sh sas <storage-account> runtime)" &&
+    eval "$runtime_env"
+unset runtime_env
+```
+
+默认中国区，不改变当前 Azure CLI 云环境；全球区使用 `AZURE_CLOUD=public`。默认 Blob 路径为 `runtime/jdk/17.0.21.1-1/linux-amd64/java.tar.gz` 和 `runtime/spark/3.5.0/v1/linux-amd64/spark.tar.gz`。同版本仅当远端 SHA256 元数据和长度与本地一致时跳过；不同内容使用新版本，禁止覆盖；不要同时运行多个上传者。上传使用单 Blob 短期 `rcw` SAS，初始化使用单 Blob 仅 `r` SAS。上传结果输出 YAML 中的两个 SHA256 值；节点安装再次核验实际内容 SHA256。账户 Key 不写入文件，不传给 AzCopy。请确认 Shared Key 访问已启用，并仅在受信终端、关闭 shell tracing 的情况下执行。脚本依赖 Azure CLI、AzCopy v10（上传阶段）及本地 SHA256 工具。
