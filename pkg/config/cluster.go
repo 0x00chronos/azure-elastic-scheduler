@@ -26,6 +26,7 @@ type Cluster struct {
 	Tags    map[string]string `yaml:"tags,omitempty"`
 	Master  ClusterMaster     `yaml:"master"`
 	Workers ClusterWorkers    `yaml:"workers"`
+	Spark   *SparkRuntime     `yaml:"spark,omitempty"`
 	baseDir string
 }
 type ClusterMaster struct {

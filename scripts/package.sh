@@ -31,8 +31,11 @@ CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" \
 chmod 0755 "$pkg/bin/azure-elastic-scheduler"
 install -m 0644 README.md LICENSE "$pkg/"
 install -m 0644 docs/design.md "$pkg/docs/"
-install -m 0644 examples/cluster.yaml examples/cluster-target.yaml "$pkg/examples/"
+install -m 0644 examples/cluster.yaml examples/cluster-target.yaml examples/cluster-spark.yaml "$pkg/examples/"
 install -m 0755 examples/master-init.sh examples/worker-init.sh "$pkg/examples/"
+mkdir -p "$pkg/examples/spark-conf" "$pkg/scripts"
+install -m 0644 examples/spark-conf/spark-defaults.conf "$pkg/examples/spark-conf/"
+install -m 0755 scripts/download-runtime.sh "$pkg/scripts/"
 
 # Do not package caller-specific YAML, keys, credentials, logs, or state.
 commit="${GITHUB_SHA:-}"

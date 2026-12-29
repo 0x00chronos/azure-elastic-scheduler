@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/azurevm"
@@ -15,8 +19,8 @@ import (
 )
 
 const clusterUsage = `Azure Elastic Scheduler — manual Spark cluster infrastructure
-Usage: azure-elastic-scheduler <validate|plan|create|status|destroy> --config FILE [options]
-  --workers N       Desired worker count for validate/plan/create (1–100; --count alias)
+Usage: azure-elastic-scheduler <validate|plan|create|provision|install|configure|start|verify|status|destroy> --config FILE [options]
+  --workers N       Desired worker count for validate/plan/create and stages (1–100; --count alias)
   --dry-run         create: offline; destroy: online read-only, no writes
   --yes             Required for actual create or destroy apply
   --ack-single-writer   Required for mutations; exclude competing writers
@@ -24,7 +28,10 @@ Usage: azure-elastic-scheduler <validate|plan|create|status|destroy> --config FI
   --state-dir       Persistent operation lock/recovery directory
   --log-level       debug|info|warn|error (stderr)
   --log-format      text|json (stderr)
-Destroy (two-phase, only manually invoked after all workloads stop):
+With optional spark configuration, create runs provision/install/configure/start/verify.
+Use these individual stage commands with the same configuration and worker count.
+Destroy (only manually invoked after all workloads stop):
+  --execute            One invocation: generate/review/confirm/apply fresh manifest
   --plan-out FILE       Save a NEW reviewed cluster destruction manifest
   --apply-plan FILE     Revalidate and apply the saved manifest
   --confirm-delete SHA256   Exact reviewed cluster manifest digest
@@ -39,11 +46,12 @@ type clusterProvider interface {
 	PoolMemberIPv4(context.Context, config.Config, string) (string, error)
 }
 type clusterDeps struct {
-	newService func(config.Config, *slog.Logger, bool) (clusterProvider, error)
+	newService   func(config.Config, *slog.Logger, bool) (clusterProvider, error)
+	confirmInput io.Reader
 }
 
 func runCluster(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	return runClusterWithDeps(ctx, args, stdout, stderr, clusterDeps{newService: defaultClusterService})
+	return runClusterWithDeps(ctx, args, stdout, stderr, clusterDeps{newService: defaultClusterService, confirmInput: os.Stdin})
 }
 func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Writer, deps clusterDeps) (runErr error) {
 	logger := newLogger(stderr, bootstrapLogging(args))
@@ -62,7 +70,7 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 	}
 	command := args[0]
 	switch command {
-	case "validate", "plan", "create", "status", "destroy":
+	case "validate", "plan", "create", "provision", "install", "configure", "start", "verify", "status", "destroy":
 	default:
 		return errors.New("unknown cluster command; use --help")
 	}
@@ -78,6 +86,7 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 	timeout := fs.Duration("timeout", 60*time.Minute, "operation timeout")
 	stateDir := fs.String("state-dir", "", "persistent local state directory")
 	out := fs.String("plan-out", "", "save new destruction plan")
+	execute := fs.Bool("execute", false, "review and execute new destruction plan interactively")
 	apply := fs.String("apply-plan", "", "reviewed destruction plan")
 	confirm := fs.String("confirm-delete", "", "reviewed cluster digest")
 	level := fs.String("log-level", "", "logging level")
@@ -100,7 +109,9 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 	if err := (config.Logging{Level: *level, Format: *format}).Validate(); err != nil {
 		return err
 	}
-	creation := command == "create" || command == "plan" || command == "validate"
+	guestStage := command == "install" || command == "configure" || command == "start" || command == "verify"
+	creation := command == "create" || command == "plan" || command == "validate" || command == "provision" || guestStage
+	mutateCreate := command == "create" || command == "provision" || (guestStage && command != "verify")
 	if provided["workers"] && provided["count"] {
 		return errors.New("choose either --workers or --count")
 	}
@@ -108,25 +119,28 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 		provided["workers"] = true
 	}
 	if provided["workers"] && (!creation || *workers < 1 || *workers > config.MaxPoolCount) {
-		return errors.New("--workers is only valid for validate/plan/create and must be 1-100")
+		return errors.New("--workers is only valid for creation/guest stages and must be 1-100")
 	}
-	for _, f := range []string{"plan-out", "apply-plan", "confirm-delete", "ack-no-drain"} {
+	for _, f := range []string{"plan-out", "apply-plan", "confirm-delete", "ack-no-drain", "execute"} {
 		if provided[f] && command != "destroy" {
 			return fmt.Errorf("--%s is only valid for destroy", f)
 		}
 	}
-	if command != "create" && command != "destroy" && (provided["yes"] || provided["ack-single-writer"]) {
-		return errors.New("mutation confirmation flags are only valid for create/destroy")
+	if !mutateCreate && command != "destroy" && (provided["yes"] || provided["ack-single-writer"]) {
+		return errors.New("mutation confirmation flags are only valid for mutating commands")
 	}
-	if command == "create" && !*dry && (!*yes || !*single) {
-		return errors.New("actual create requires --yes --ack-single-writer")
+	if mutateCreate && !*dry && (!*yes || !*single) {
+		return errors.New("actual mutation requires --yes --ack-single-writer")
 	}
 	if command == "destroy" {
 		if *apply != "" && *out != "" {
 			return errors.New("--plan-out and --apply-plan are mutually exclusive")
 		}
-		if *apply == "" && !*dry && *out == "" {
-			return errors.New("destroy requires --dry-run, --plan-out or --apply-plan")
+		if *execute && (*apply != "" || *dry || *confirm != "" || !*yes || !*single || !*noDrain) {
+			return errors.New("destroy --execute requires --yes --ack-no-drain --ack-single-writer and cannot combine with --dry-run, --apply-plan or --confirm-delete")
+		}
+		if *apply == "" && !*dry && *out == "" && !*execute {
+			return errors.New("destroy requires --dry-run, --plan-out, --apply-plan or --execute")
 		}
 		if *apply != "" && !*dry && (!*yes || !*single || !*noDrain || *confirm == "") {
 			return errors.New("destroy apply requires --yes --ack-no-drain --ack-single-writer --confirm-delete SHA256")
@@ -168,6 +182,13 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 		if err != nil {
 			return err
 		}
+		sparkInputs, err := c.ReadSparkInputs((command == "create" || guestStage) && !*dry, command == "create" || command == "install", command != "provision" && command != "install", mm, wm)
+		if err != nil {
+			return err
+		}
+		if guestStage && sparkInputs == nil {
+			return errors.New("guest stage requires spark configuration")
+		}
 		// Validate the worker material with a maximum-length address before any writes.
 		previewIP := c.Master.PrivateIP
 		if previewIP == "" {
@@ -179,11 +200,22 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 		if command == "validate" {
 			return writeJSON(stdout, map[string]any{"valid": true, "cluster": c.Name, "workers": c.Workers.Count})
 		}
-		if command == "plan" || *dry {
-			return writeJSON(stdout, map[string]any{"mode": "offline_no_azure_calls", "cluster": c.Name, "master": azurevm.BuildPlan(master), "workers": azurevm.BuildPlan(worker), "total_vms": c.Workers.Count + 1, "spark_readiness": "not_verified"})
+		if guestStage && *dry {
+			return writeJSON(stdout, map[string]any{"mode": "offline_no_azure_calls", "cluster": c.Name, "stage": command, "workers": c.Workers.Count, "spark_readiness": "not_verified"})
 		}
+		if command == "plan" || *dry {
+			return writeJSON(stdout, map[string]any{"mode": "offline_no_azure_calls", "cluster": c.Name, "master": azurevm.BuildPlan(master), "workers": azurevm.BuildPlan(worker), "total_vms": c.Workers.Count + 1, "spark_readiness": "not_verified", "spark_runtime_setup": sparkInputs != nil})
+		}
+		if command == "provision" {
+			sparkInputs = nil
+		}
+		cleanup, confHash, err := preflightSpark(sparkInputs)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
 		stage = "authentication"
-		svc, err := deps.newService(master, logger, false)
+		svc, err := deps.newService(master, logger, guestStage)
 		if err != nil {
 			return err
 		}
@@ -197,8 +229,34 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 			return err
 		}
 		defer release()
+		if guestStage {
+			stage = "spark_" + command
+			nodes, err := provisionSpark(ctx, c, svc, state, sparkInputs, confHash, command, logger)
+			out := map[string]any{"cluster": c.Name, "stage": command, "complete": err == nil, "nodes": nodes}
+			if len(nodes) > 0 {
+				out["master_url"] = "spark://" + nodes[0].IP + ":7077"
+			}
+			if err == nil && (command == "verify" || command == "start") {
+				out["spark_readiness"] = "ready"
+			}
+			if e := writeJSON(stdout, out); e != nil {
+				return errors.Join(err, e)
+			}
+			return err
+		}
 		stage = "create"
 		result, err := createCluster(ctx, c, svc, state, mm, wm, logger)
+		if err == nil && sparkInputs != nil {
+			stage = "spark_setup"
+			result.ARMComplete = true
+			result.Complete = false
+			result.SparkReadiness = "not_ready"
+			result.Nodes, err = provisionSpark(ctx, c, svc, state, sparkInputs, confHash, "create", logger)
+			if err == nil {
+				result.Complete = true
+				result.SparkReadiness = "ready"
+			}
+		}
 		if outputErr := writeJSON(stdout, result); outputErr != nil {
 			return errors.Join(err, outputErr)
 		}
@@ -218,7 +276,7 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 			return errors.New("--confirm-delete must match the reviewed cluster manifest digest")
 		}
 	}
-	readOnly := command == "status" || *dry || *apply == ""
+	readOnly := command == "status" || *dry || (*apply == "" && !*execute)
 	stage = "authentication"
 	svc, err := deps.newService(c.RoleConfig(true, 0), logger, readOnly)
 	if err != nil {
@@ -233,6 +291,46 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 		return e
 	}
 	stage = "destroy_plan"
+	if *execute {
+		state, err := newOperationState(c.RoleConfig(true, 0), *stateDir)
+		if err != nil {
+			return err
+		}
+		release, err := state.acquire()
+		if err != nil {
+			return err
+		}
+		defer release()
+		plan, err := planClusterDestroy(ctx, c, svc)
+		if err != nil {
+			return err
+		}
+		path := *out
+		if path == "" {
+			path = filepath.Join(state.dir, state.key+"."+time.Now().UTC().Format("20060102T150405.000000000Z")+".destroy.json")
+		}
+		if err = saveExclusiveJSON(path, plan); err != nil {
+			return err
+		}
+		if err = writeJSON(stderr, plan); err != nil {
+			return err
+		}
+		if deps.confirmInput == nil {
+			return errors.New("destroy requires interactive confirmation")
+		}
+		fmt.Fprintf(stderr, "All listed resources will be permanently deleted. Confirm all jobs ended and data persisted. Type cluster name %s to delete: ", c.Name)
+		reader := bufio.NewReader(io.LimitReader(deps.confirmInput, 1024))
+		line, err := reader.ReadString('\n')
+		if err != nil || strings.TrimSpace(line) != c.Name {
+			return errors.New("destruction canceled; no resources deleted")
+		}
+		stage = "destroy"
+		result, err := destroyCluster(ctx, c, svc, state, plan)
+		if e := writeJSON(stdout, result); e != nil {
+			return errors.Join(err, e)
+		}
+		return err
+	}
 	if *apply == "" {
 		plan, err := planClusterDestroy(ctx, c, svc)
 		if err != nil {
@@ -282,6 +380,8 @@ type clusterCreateResult struct {
 	MasterURL      string               `json:"master_url,omitempty"`
 	Complete       bool                 `json:"complete"`
 	SparkReadiness string               `json:"spark_readiness"`
+	ARMComplete    bool                 `json:"arm_complete,omitempty"`
+	Nodes          []sparkNode          `json:"nodes,omitempty"`
 }
 
 func applyClusterRole(ctx context.Context, svc clusterProvider, state operationState, c config.Config, m config.Material, p azurevm.ScalePlan) (azurevm.ScaleResult, error) {

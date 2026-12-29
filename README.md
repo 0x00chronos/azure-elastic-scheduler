@@ -227,3 +227,31 @@ auth:
 本仓库的测试使用本地验证与模拟 Azure SDK 传输；不代表真实 Spark 镜像运行、各区域配额/静态 IP 或 Azure 租户权限已验证。建议先用真实 TEST 环境创建 1 Master + 2 Worker、确认注册、提交并完成一项测试作业，再手动销毁并核对 VM/磁盘/NIC 全部不存在。
 
 [Azure 自定义数据](https://learn.microsoft.com/en-us/azure/virtual-machines/custom-data) · [Azure 私网 IP](https://learn.microsoft.com/en-us/azure/virtual-network/private-ip-addresses) · [Spark Standalone](https://spark.apache.org/docs/latest/spark-standalone.html)
+
+## 一键 Spark 集群（Debian 13 / Linux x86_64）
+
+使用 `examples/cluster-spark.yaml`（或在现有 v2 配置加入 `spark`，移除两角色的 `init_script_file`、`init_script`、`custom_data_file`）。未配置 `spark` 时保留原纯基础设施模式。此模式不进行 Spark 作业编排。
+
+1. Linux 调度机执行 `bash scripts/download-runtime.sh`。脚本只下载校验官方 Microsoft OpenJDK 17 和 Spark 3.5.0 Hadoop 3/Scala 2.12。不封装、不上传；自行调整 `spark-runtime-stage/spark/`（JAR 等），然后在 staging 目录执行 `tar -czf java.tar.gz java; tar -czf spark.tar.gz spark; sha256sum java.tar.gz spark.tar.gz`。上传到私有 Blob，填入最终 SHA256。Java 17 是 Spark 3.5.0 官方支持的最高 Java 主版本；Spark 3.5.0 本身是老版本，需评估补丁风险。
+2. 配置 `spark.config_dir`（相对 YAML 或绝对路径），放入自己的 `core-site.xml`、`hdfs-site.xml`、`hive-site.xml`、`spark-defaults.conf`、`spark-env.sh` 等平面普通文件；不要提交生产配置和密钥。`spark-env.sh` 不应覆盖 CLI 约定的 JAVA_HOME、SPARK_HOME、SPARK_PID_DIR、SPARK_IDENT_STRING 和 Master RPC/UI 端口。提供两个角色公共 SSH 公钥匹配的本地专用无口令私钥（0600），节点管理员需支持 `sudo -n`，不要开放 root SSH。
+3. 在运行 `install` 或 `create` 前，将两个仅限单 Blob、短效只读 HTTPS SAS URL 设置为 `AES_JAVA_BLOB_URL`、`AES_SPARK_BLOB_URL` 环境变量。不要提交到 Git、写入 YAML 或命令历史。CLI 经 SSH stdin 将地址交给节点下载，不放入 ARM custom data、计划或输出。要求节点能访问 Blob、调度机能访问节点私网 SSH、各节点互通 Spark 端口。若不允许 TOFU，预先验证并登记 VM 的 SSH host key；默认示例显式接受首次连接，之后拒绝变化。known-hosts 文件在 `--state-dir` 下，以 scope key 命名，host alias 为 `aes-` 加 SHA256(ARM ID + NUL + VM unique ID)。仅在受信私网使用 TOFU，首连仍不具备独立主机身份验证。受信用户才可访问 Spark RPC/UI，Spark 认证/网络 ACL 由部署者配置。
+
+```bash
+# 一键：准备 1 Master + 3 Worker、等待 cloud-init、下载校验、SCP、启动、验证 ALIVE
+azure-elastic-scheduler create --config examples/cluster-spark.yaml --workers 3 --yes --ack-single-writer
+
+# 或者链式分阶段（每个命令独立、前置失败即停止；部分目录移动失败需检查 guest 并修复或审阅后销毁再创建；保持同一配置、worker 数与 state-dir）
+C=examples/cluster-spark.yaml
+azure-elastic-scheduler provision --config "$C" --workers 3 --yes --ack-single-writer &&
+azure-elastic-scheduler install --config "$C" --workers 3 --yes --ack-single-writer &&
+azure-elastic-scheduler configure --config "$C" --workers 3 --yes --ack-single-writer &&
+azure-elastic-scheduler start --config "$C" --workers 3 --yes --ack-single-writer &&
+azure-elastic-scheduler verify --config "$C" --workers 3
+
+# ARM 实例状态仍可独立查询；verify 通过 Master JSON 验证实际注册的 Worker IP 集合
+azure-elastic-scheduler status --config "$C"
+# 所有 Spark 任务结束且结果已外部持久化后，手动销毁。
+azure-elastic-scheduler destroy --config "$C" --execute --yes --ack-single-writer --ack-no-drain
+```
+
+`destroy --execute` 单次调用保存并展示新清单，要求输入集群名，确认后重新校验身份、磁盘、网卡，按 Worker → Master 销毁。旧的 `--plan-out` / `--apply-plan` 流程仍然有效。CLI 不会自发销毁失败的创建。分阶段/全流程均不自动回收、重启、覆盖已有不同指纹的运行时或配置；如果 guest 阶段失败，看 `/var/log/spark-init.log` 及 Spark 日志，在相同状态目录继续指定阶段。ARM 不确定失败仍保留原恢复 journal 并阻止后续写操作。JDK/Spark 解包固定到 `/opt/java` 和 `/opt/spark`；root 安装并管理启动，默认使用无登录权限的 spark 服务账户运行 JVM/Executor（`spark.run_as_root: true` 可显式使用 root，仅适用于完全受信单租户；提交的 Spark 代码会继承 Worker 身份，root Worker 意味着任意提交代码以 root 执行）。共享服务账户不是多租户安全隔离，需限制受信提交者，禁用未使用的 REST 提交接口。环境写入 `/etc/profile.d/spark.sh`。实际 Spark 可用性只在所有指定 Worker ALIVE 后报告；不代表 Hadoop/Job 作业或网络 ACL 已验收。Ephemeral OS Disk 不持久化任务结果。`verify` 是实际联机检查，不执行作业。`status` 不连接 guest。包文件必须来自自己可信的构建，SHA256 不证明来源真实性。下载脚本的签名/发布渠道可另外核实。
