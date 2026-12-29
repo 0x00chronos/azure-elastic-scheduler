@@ -89,7 +89,29 @@ workers:
 - `master.private_ip` 通过 NIC Static allocation 在 Azure 层绑定；先检查实际子网范围与地址可用性，最终由 Azure 创建请求判定。不得占用 Azure 保留地址或其他资源地址；不可用时拒绝，**不自动换 IP**。删除 Master 的 NIC 后该地址释放，不保证下一次仍空闲。不同并发集群不能共用同一静态 IP。
 - Worker 一律动态 IP。工具不创建 VNet、子网、NSG、公网 IP 或网络入站规则。Azure 中国区可用 `cloud: china`。
 - `workers.count` 1–100，可由 `--workers N` 或 `--count N`（二选一）覆盖。总 VM 数量为 N+1。
-- VM 镜像必须是 generalized Linux Managed Image，或 Compute Gallery 的明确版本 ARM ID，不能用 `latest` 或 Marketplace URN；拒绝自带数据盘的镜像。磁盘支持 Standard_LRS、StandardSSD_LRS、Premium_LRS；OS 1–4095 GiB，数据盘 1–32767 GiB、LUN 0–63 不重复，实际规格以 Azure 为准。
+- 各角色 VM 镜像二选一：`image_id`（generalized Linux Managed Image 或 Compute Gallery 的明确版本 ARM ID）；或者 `image_reference`（Azure 官方/无需 Purchase Plan 的 Linux 平台镜像）。拒绝自带数据盘的镜像。磁盘支持 Standard_LRS、StandardSSD_LRS、Premium_LRS；OS 1–4095 GiB，数据盘 1–32767 GiB、LUN 0–63 不重复，实际规格以 Azure 为准。
+
+### Azure 官方平台镜像（Debian 等）
+
+在 `master.vm` 和/或 `workers.vm` 中移除 `image_id`，改用：
+
+```yaml
+image_reference:
+  publisher: debian
+  offer: debian-13
+  sku: 13-gen2
+  version: latest
+```
+
+镜像可独立为 Master、Worker 设置。也可使用 Azure 返回的明确 `x.y.z` 版本（建议固定版本，以确保所有节点一致）。`latest` 在在线创建每台新 VM 时查找当前版本，并将经预检的具体版本传给 Azure；现有 VM 不会自动更新。离线 `plan` 仅显示所配置的引用，不验证区域镜像是否可用。可通过实际 Azure 云和区域查询：
+
+```bash
+az vm image show --location <azure.location> --urn debian:debian-13:13-gen2:latest
+```
+
+在线检查镜像版本存在、OS 为 Linux、无镜像自带数据盘且无需 Marketplace Purchase Plan；不接受 Marketplace 条款或购买计划。平台镜像接口不提供 OS 源盘容量/专用化状态，OS 盘大小、镜像与 VM 规格/代际兼容性由 Azure 最终校验。镜像目录读取需要订阅相应的读取权限，已有订阅 Reader 即可；不需要额外 Marketplace 写入权限。
+
+官方 Debian 是基础操作系统，通常未安装 Spark/JDK。示例 `master-init.sh` 和 `worker-init.sh` 仍假设镜像已预装 Spark；使用官方镜像时请修改初始化脚本安装所需软件及配置，并确认私网节点能够访问批准的软件源。Ephemeral OS Disk 的配置与预检规则不变。
 
 ### 临时系统盘（Ephemeral OS Disk）
 

@@ -112,18 +112,41 @@ type Auth struct {
 	ClientSecretEnv string `yaml:"client_secret_env,omitempty"`
 }
 type VM struct {
-	Name             string     `yaml:"name"`
-	Size             string     `yaml:"size"`
-	AdminUsername    string     `yaml:"admin_username"`
-	SSHPublicKeyFile string     `yaml:"ssh_public_key_file"`
-	ImageID          string     `yaml:"image_id"`
-	OSDisk           Disk       `yaml:"os_disk"`
-	DataDisks        []DataDisk `yaml:"data_disks,omitempty"`
-	CustomDataFile   string     `yaml:"custom_data_file,omitempty"`
+	Name             string          `yaml:"name"`
+	Size             string          `yaml:"size"`
+	AdminUsername    string          `yaml:"admin_username"`
+	SSHPublicKeyFile string          `yaml:"ssh_public_key_file"`
+	ImageID          string          `yaml:"image_id,omitempty"`
+	ImageReference   *ImageReference `yaml:"image_reference,omitempty" json:",omitempty"`
+	OSDisk           Disk            `yaml:"os_disk"`
+	DataDisks        []DataDisk      `yaml:"data_disks,omitempty"`
+	CustomDataFile   string          `yaml:"custom_data_file,omitempty"`
 	// Initialization sources are create-only. Never serialize inline script text
 	// or its file path to plans or creation-spec JSON.
 	InitScriptFile string  `yaml:"init_script_file,omitempty" json:"-"`
 	InitScript     *string `yaml:"init_script,omitempty" json:"-"`
+}
+
+// ImageReference selects a generalized Linux platform/Marketplace image by URN parts.
+// A nil reference preserves the original managed/gallery image configuration and digest.
+type ImageReference struct {
+	Publisher string `yaml:"publisher" json:"publisher"`
+	Offer     string `yaml:"offer" json:"offer"`
+	SKU       string `yaml:"sku" json:"sku"`
+	Version   string `yaml:"version" json:"version"`
+}
+
+var imageComponent = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+var platformVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+
+func (r ImageReference) Validate() error {
+	if !imageComponent.MatchString(r.Publisher) || !imageComponent.MatchString(r.Offer) || !imageComponent.MatchString(r.SKU) {
+		return errors.New("vm.image_reference requires valid publisher, offer and sku")
+	}
+	if r.Version != "latest" && !platformVersion.MatchString(r.Version) {
+		return errors.New("vm.image_reference.version must be latest or an explicit numeric x.y.z version")
+	}
+	return nil
 }
 
 // InitializationConfigured reports whether a YAML initialization source was selected.
@@ -295,8 +318,15 @@ func (c Config) ValidateCreate() error {
 	if err := c.VM.validateInitialization(); err != nil {
 		return err
 	}
-	if !imageID.MatchString(c.VM.ImageID) {
-		return errors.New("vm.image_id must be a managed image or an explicit gallery image version ARM ID")
+	if c.VM.ImageReference != nil {
+		if c.VM.ImageID != "" {
+			return errors.New("vm.image_id and vm.image_reference are mutually exclusive")
+		}
+		if err := c.VM.ImageReference.Validate(); err != nil {
+			return err
+		}
+	} else if !imageID.MatchString(c.VM.ImageID) {
+		return errors.New("specify vm.image_id (managed image or explicit gallery image version ARM ID) or vm.image_reference")
 	}
 	if !subnetID.MatchString(c.Network.SubnetID) {
 		return errors.New("network.subnet_id must be a subnet ARM ID")

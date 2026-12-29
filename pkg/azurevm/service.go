@@ -119,7 +119,13 @@ func (s *Service) createVMWithRecorder(ctx context.Context, c config.Config, mat
 	if !isNotFound(err) {
 		return result, safeError("check VM existence", err)
 	}
-	if err := s.checkImage(ctx, c); err != nil {
+	if c.VM.ImageReference != nil {
+		resolved, err := s.resolvePlatformImage(ctx, c)
+		if err != nil {
+			return result, err
+		}
+		c.VM.ImageReference = &resolved // local copy; the caller's declared config/digest stays unchanged.
+	} else if err := s.checkImage(ctx, c); err != nil {
 		return result, err
 	}
 	if err := s.checkEphemeralSKU(ctx, c); err != nil {

@@ -286,3 +286,17 @@ func write(t *testing.T, path string, data []byte) {
 		t.Fatal(err)
 	}
 }
+
+func TestClusterMarketplaceImageDryRun(t *testing.T) {
+	file := clusterFile(t)
+	raw := strings.Replace(clusterYAML, "image_id: /subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-images/providers/Microsoft.Compute/images/linux", "image_reference:\n      publisher: debian\n      offer: debian-13\n      sku: 13-gen2\n      version: latest", 1)
+	write(t, file, []byte(raw))
+	p := newFakeCluster()
+	if _, err := callCluster(t, p, "validate", "--config", file); err != nil {
+		t.Fatal(err)
+	}
+	out, err := callCluster(t, p, "create", "--config", file, "--dry-run", "--workers", "2")
+	if err != nil || p.factoryCalls != 0 || strings.Count(out, `"publisher": "debian"`) != 2 || strings.Contains(out, `"image_id"`) {
+		t.Fatalf("bad platform image dry-run: %v %s", err, out)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/config"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 )
 
@@ -14,6 +15,10 @@ import (
 // A data disk image needs an explicit FromImage mapping; v1 supports empty data
 // disks only and must not accidentally inherit unconfigured disks.
 func (s *Service) checkImage(ctx context.Context, c config.Config) error {
+	if c.VM.ImageReference != nil {
+		_, err := s.resolvePlatformImage(ctx, c)
+		return err
+	}
 	parts := strings.Split(c.VM.ImageID, "/") // ValidateCreate has checked the complete shape.
 	subscription, rg := parts[2], parts[4]
 	if strings.EqualFold(parts[7], "images") {
@@ -82,4 +87,48 @@ func validateImageOS(osType *armcompute.OperatingSystemTypes, state *armcompute.
 		return fmt.Errorf("OS disk size must be at least image size %d GiB", *min)
 	}
 	return nil
+}
+
+// resolvePlatformImage reads only image inventory, never accepts Marketplace terms.
+// Resolve latest to an explicit version before getting metadata and creating a VM
+// so the actual image is the same version that was checked. ARM checks OS disk
+// size, VM architecture/generation and other compatibility; this API does not
+// expose the source OS disk size or generalized/specialized state for platform images.
+func (s *Service) resolvePlatformImage(ctx context.Context, c config.Config) (config.ImageReference, error) {
+	r := *c.VM.ImageReference
+	client, err := armcompute.NewVirtualMachineImagesClient(s.subscription, s.cred, s.options)
+	if err != nil {
+		return r, errors.New("construct platform image client failed")
+	}
+	if r.Version == "latest" {
+		list, err := client.List(ctx, c.Azure.Location, r.Publisher, r.Offer, r.SKU, &armcompute.VirtualMachineImagesClientListOptions{Top: to.Ptr(int32(1)), Orderby: to.Ptr("name desc")})
+		if err != nil {
+			return r, safeError("resolve latest platform image version", err)
+		}
+		if len(list.VirtualMachineImageResourceArray) == 0 || list.VirtualMachineImageResourceArray[0] == nil {
+			return r, errors.New("platform image has no versions in azure.location")
+		}
+		r.Version = stringValue(list.VirtualMachineImageResourceArray[0].Name)
+		if r.Version == "latest" || r.Validate() != nil {
+			return r, errors.New("platform image version metadata is missing or invalid")
+		}
+	}
+	image, err := client.Get(ctx, c.Azure.Location, r.Publisher, r.Offer, r.SKU, r.Version, nil)
+	if err != nil {
+		return r, safeError("read platform image", err)
+	}
+	if !strings.EqualFold(stringValue(image.Location), c.Azure.Location) || stringValue(image.Name) != r.Version {
+		return r, errors.New("platform image region/version metadata does not match the requested image")
+	}
+	p := image.Properties
+	if p == nil || p.OSDiskImage == nil || p.OSDiskImage.OperatingSystem == nil || *p.OSDiskImage.OperatingSystem != armcompute.OperatingSystemTypesLinux {
+		return r, errors.New("only Linux platform images with OS metadata are supported")
+	}
+	if p.Plan != nil {
+		return r, errors.New("platform images requiring a marketplace purchase plan are not supported")
+	}
+	if len(p.DataDiskImages) > 0 {
+		return r, errors.New("images containing data disks are not supported")
+	}
+	return r, nil
 }

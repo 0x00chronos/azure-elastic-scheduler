@@ -216,3 +216,29 @@ func TestEphemeralOSDiskValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestPlatformImageValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		imageID string
+		ref     *ImageReference
+		valid   bool
+	}{
+		{"latest", "", &ImageReference{"debian", "debian-13", "13-gen2", "latest"}, true},
+		{"explicit", "", &ImageReference{"debian", "debian-13", "13-gen2", "13.0.20261201"}, true},
+		{"neither", "", nil, false},
+		{"both", validConfig().VM.ImageID, &ImageReference{"debian", "debian-13", "13-gen2", "latest"}, false},
+		{"missing offer", "", &ImageReference{"debian", "", "13-gen2", "latest"}, false},
+		{"bad publisher", "", &ImageReference{"../debian", "debian-13", "13-gen2", "latest"}, false},
+		{"missing version", "", &ImageReference{"debian", "debian-13", "13-gen2", ""}, false},
+		{"invalid version", "", &ImageReference{"debian", "debian-13", "13-gen2", "13/latest"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validConfig()
+			c.VM.ImageID, c.VM.ImageReference = tc.imageID, tc.ref
+			if err := c.ValidateCreate(); (err == nil) != tc.valid {
+				t.Fatalf("got %v, valid=%v", err, tc.valid)
+			}
+		})
+	}
+}

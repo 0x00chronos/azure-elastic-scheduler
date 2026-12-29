@@ -92,12 +92,16 @@ func BuildVM(c config.Config, material config.Material, nicID, operation string)
 		// Omit the delete option, as in Azure's ephemeral creation example.
 		osDisk.DeleteOption = nil
 	}
+	image := &armcompute.ImageReference{ID: to.Ptr(c.VM.ImageID)}
+	if r := c.VM.ImageReference; r != nil {
+		image = &armcompute.ImageReference{Publisher: to.Ptr(r.Publisher), Offer: to.Ptr(r.Offer), SKU: to.Ptr(r.SKU), Version: to.Ptr(r.Version)}
+	}
 	return armcompute.VirtualMachine{
 		Location: to.Ptr(c.Azure.Location), Tags: tags(c, operation),
 		Properties: &armcompute.VirtualMachineProperties{
 			HardwareProfile: &armcompute.HardwareProfile{VMSize: to.Ptr(armcompute.VirtualMachineSizeTypes(c.VM.Size))},
 			StorageProfile: &armcompute.StorageProfile{
-				ImageReference: &armcompute.ImageReference{ID: to.Ptr(c.VM.ImageID)},
+				ImageReference: image,
 				OSDisk:         osDisk, DataDisks: disks,
 			},
 			OSProfile:      osProfile,

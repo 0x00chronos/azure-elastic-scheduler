@@ -9,7 +9,7 @@
 - `<name>-master`：固定 1 台 Slot 001，可指定静态私网 IPv4。`<name>-workers`：N 台动态地址，Slot 001..N。
 - 每个角色的 `Config` 由 `pkg/config.Cluster` 编译为原生 v1 Provider 输入，VM 名称与 pool 自动生成。所有资源受原有 aes-managed-by/aes-pool/aes-slot/aes-operation 标签验证；v2 额外带 `aes-cluster` 与 `aes-role`。实际 VMID、资产 immutable ID 和附属关系必须相符，标签不是权限边界。
 - create 离线 validate/plan 验证两个角色及本地材料，包括 Worker 模板最大长度；实际执行在线读两个角色清单预检，拒绝隐式缩容和 Worker-only 残留；然后按 Master、Worker 的顺序使用已有 `ScaleProvider.PlanScale/ExecuteScale` 创建缺失槽位。Master 归属与 NIC 私网 IP 核验后，以实际 IP/URL 做字面替换；重新读取 Worker 计划且验证清单不漂移。不会更新既有 VM 或启动被停止的 VM。
-- ARM 成功只证明基础设施创建成功，Spark 进程与注册由用户以 cloud-init/SSH/Master UI 检查；镜像需预装一致的 Spark 依赖。地址、认证与私网通信不代表 Spark 集群已就绪。多任务期间不执行基础设施销毁。
+- ARM 成功只证明基础设施创建成功，Spark 进程与注册由用户以 cloud-init/SSH/Master UI 检查；镜像需预装一致的 Spark 依赖，或通过初始化脚本安装。支持自定义 ARM 镜像 ID 或无需购买计划的 Linux 平台镜像引用；latest 每台新 VM 在线解析并验证具体版本。地址、认证与私网通信不代表 Spark 集群已就绪。多任务期间不执行基础设施销毁。
 - 固定 IP 属于 NIC；读取目标子网及 Virtual Network IP availability，检查范围/平台保留与已用状态；Azure NIC create 是最终分配权威，查询不能锁住 IP。若地址变化、不存在或不可用，失败而不是换地址。
 
 ## 删除与故障恢复
