@@ -36,10 +36,10 @@ func (s *Service) PlanScale(ctx context.Context, c config.Config, material confi
 	pageNumber := 0
 	plan := ScalePlan{Version: 1, Cloud: c.Azure.Cloud, SubscriptionID: c.Azure.SubscriptionID, ResourceGroup: c.Azure.ResourceGroup, Pool: c.PoolName(), DesiredCount: c.PoolCount(), Keep: []VMIdentity{}, Create: []string{}, Delete: []DeleteTarget{}, Warnings: []string{
 		"IRREVERSIBLE DATA LOSS: selected VM OS/data disks and NICs will be permanently deleted; no backup or workload drain is performed.",
-		"Deletion order is highest numeric slot first. Existing retained slots are never resized or automatically started.",
+		"Deletion selects highest numeric slots first; concurrent batches may complete out of order. Existing retained slots are never resized or automatically started.",
 		"This read-only plan is not a transaction or lock. Apply rechecks immutable IDs and attachments but Azure DELETE has no conditional If-Match guarantee.",
 		"An external single-writer window is required: exclude competing schedulers and portal changes until completion. Local locks do not coordinate other hosts.",
-		"Any uncertain deletion or partial cleanup stops execution. Preserve the manifest/recovery record and inspect exact resources manually before new mutations.",
+		"Any uncertain deletion or partial cleanup stops later batches after in-flight operations settle. Preserve the manifest/recovery record and inspect exact resources manually before new mutations.",
 	}}
 	pager := s.vms.NewListPager(c.Azure.ResourceGroup, nil)
 	listed := map[string]*armcompute.VirtualMachine{}

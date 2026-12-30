@@ -213,13 +213,16 @@ auth:
 # 用户明确触发创建（产生费用；确保单写者）
 ./bin/azure-elastic-scheduler create --config cluster.yaml --workers 5 --yes --ack-single-writer
 
-# 查询：实际发现数、运行状态、Master 私网 IP 及 Spark URL
+# 查询（默认 table）；JSON 兼容原有结构，CSV/TSV 便于导出
 ./bin/azure-elastic-scheduler status --config cluster.yaml
+./bin/azure-elastic-scheduler status --config cluster.yaml -o json
+./bin/azure-elastic-scheduler status --config cluster.yaml --output csv
+./bin/azure-elastic-scheduler status --config cluster.yaml -o tsv
 ```
 
-`create` 先预检两个角色的归属和创建材料，然后创建或确认 Master，再获取实际 IP、渲染 Worker 材料并补齐 Worker。现有明确归属 Azure VM 不改规格、不重跑 cloud-init、不自动开机；一键 Spark 模式在确认 VM 后继续 guest 阶段检查；更小数量不会隐式缩容，检测到多余 VM 时拒绝。发现 Worker 存在但 Master 丢失或静态 Master IP 不一致，停止并要求人工核实，不猜测旧 Worker 属于新 Master。创建过程中首个不确定/失败即停止，保留恢复日志及可能已创建资产，不自动删除。当前 ARM 创建顺序串行，客户机初始化可发生重叠。不创建公网 IP。
+`create` 先预检两个角色的归属和创建材料，然后创建或确认 Master，再获取实际 IP、渲染 Worker 材料并补齐 Worker。现有明确归属 Azure VM 不改规格、不重跑 cloud-init、不自动开机；一键 Spark 模式在确认 VM 后继续 guest 阶段检查；更小数量不会隐式缩容，检测到多余 VM 时拒绝。发现 Worker 存在但 Master 丢失或静态 Master IP 不一致，停止并要求人工核实，不猜测旧 Worker 属于新 Master。Master 创建成功且已核实实际私网地址后，Worker 并行按批创建，默认每批最多 5 台，可通过 `--parallelism N`（1–20）覆盖；`--parallelism 1` 恢复串行。安装运行时、SCP 配置、启动 Worker 同样按批并行，每一阶段先处理 Master，启动时等待 Master 真正 ALIVE。每批中已经开始的操作会等待返回（全局超时仍有效），任一失败均不再启动下一批或下一阶段，保留恢复日志及可能已创建资产，不自动删除。不创建公网 IP。
 
-`status` 是 ARM 实际清单及实例状态，而不是 Spark 任务/Worker 服务状态。Master 地址查自经过归属校验的 NIC。分页/逐机读取异常返回 partial、非零退出，列表不完整时总数为 null，不能把空输出视为不存在。使用同一个 `cluster.yaml` 执行 `status` 或 `destroy`；这两个命令不会读取原镜像、公钥、Spark 配置或初始化文件。
+`status` 是 ARM 实际清单及实例状态，而不是 Spark 任务/Worker 服务状态。Master 地址查自经过归属校验的 NIC。分页/逐机读取异常返回 partial、非零退出，列表不完整时总数为 null，不能把空输出视为不存在。默认表格显示实际发现、运行/停止/未知计数和 VM 明细；`-o json` 保留旧 JSON 结构，`-o csv` / `-o tsv` 的 `record_type=pool` 行为各角色汇总，`record_type=vm` 行为实例明细（即使无 VM 或清单不完整也保留汇总；未知总数为空而非 0）。所有格式的 partial 状态仍保留并返回非零错误，日志仍在 stderr。使用同一个 `cluster.yaml` 执行 `status` 或 `destroy`；这两个命令不会读取原镜像、公钥、Spark 配置或初始化文件。
 
 ## 4. 手动销毁整个集群（交互确认或显式两阶段）
 
@@ -243,7 +246,7 @@ auth:
 ```
 
 - `destroy` 无默认实际删除行为；需 `--apply-plan`、准确的顶层摘要、`--yes`、`--ack-no-drain`、`--ack-single-writer`。
-- 删除前同时重读两个角色清单，改变即拒绝；先处理 Worker（高编号优先），再处理 Master。每台 VM 删除后确认不存在，才另行删除其独占磁盘/NIC，并验证不存在。
+- 删除前同时重读两个角色清单，改变即拒绝；先按高编号选取 Worker 并发批次（默认 5，`--parallelism N` 可设 1–20），各批内完成先后不保证；所有 Worker 及其独占资源成功回收后才删除 Master。每台 VM 删除后确认不存在，才另行删除其独占磁盘/NIC，并验证不存在。恢复日志写入串行化，每个请求之前持久化准确身份/状态。失败时等待当前批次已开始的操作返回，停止后续批次及 Master 删除，保留 pending journal；重新运行前按实际资源和日志核对。升级后请重新生成并审核旧销毁清单（清单警告语义已更新）。
 - 新的 v2 资产在 VM/NIC 上带有 `aes-cluster`、`aes-role` 和原有 `aes-pool`、`aes-slot`、`aes-operation` 等归属标签。缺失或冲突时拒绝接管/删除。标签只作归属元数据，不是安全授权边界；不可手工造标签。Azure API 没有本实现可用的条件 DELETE，仍须外部单写者窗口。
 - 操作锁/持久 recovery journal 位于 `--state-dir`、`$XDG_STATE_HOME/azure-elastic-scheduler` 或 `~/.local/state/azure-elastic-scheduler`，跨同云/订阅/RG 的本工具写操作串行。失败、进程崩溃、超时或不确定删除时保留 pending 状态；按日志与 Azure 实际资源核对，未确认无在途操作前不得盲目重试、换 state-dir 或删锁。两角色删除不是原子事务。
 
@@ -251,7 +254,7 @@ auth:
 
 ## 5. 权限与验证
 
-目标资源组需 VM、NIC、磁盘读写/删除权限，子网读取与 join，源镜像读取/使用。临时 OS 盘还需订阅级 `Microsoft.Compute/skus/read`；静态 IP 还需读取子网及虚拟网络 IP 可用性查询权限；实时分配仍以 Azure 为准。最小权限按实际作用域授权，不默认使用 Owner。程序只通过所选身份访问 Azure。所有正常 JSON 输出在 stdout；日志在 stderr，支持 `--log-level debug|info|warn|error`、`--log-format text|json`，不会输出凭据、SSH 公钥、初始化正文或 HTTP body。`--timeout` 是整个命令期限，默认 60m。
+目标资源组需 VM、NIC、磁盘读写/删除权限，子网读取与 join，源镜像读取/使用。临时 OS 盘还需订阅级 `Microsoft.Compute/skus/read`；静态 IP 还需读取子网及虚拟网络 IP 可用性查询权限；实时分配仍以 Azure 为准。最小权限按实际作用域授权，不默认使用 Owner。程序只通过所选身份访问 Azure。所有正常结果在 stdout（status 可选 table/json/csv/tsv，其余 JSON）；日志在 stderr，支持 `--log-level debug|info|warn|error`、`--log-format text|json`，不会输出凭据、SSH 公钥、初始化正文或 HTTP body。`--timeout` 是整个命令期限，默认 60m。
 
 本仓库的测试使用本地验证与模拟 Azure SDK 传输；不代表真实 Spark 镜像运行、各区域配额/静态 IP 或 Azure 租户权限已验证。建议先用真实 TEST 环境创建 1 Master + 2 Worker、确认注册、提交并完成一项测试作业，再手动销毁并核对 VM/磁盘/NIC 全部不存在。
 
@@ -267,7 +270,7 @@ auth:
 
 ```bash
 # 一键：准备 1 Master + 3 Worker、等待 cloud-init、下载校验、SCP、启动、验证 ALIVE
-azure-elastic-scheduler create --config cluster.yaml --workers 3 --yes --ack-single-writer
+azure-elastic-scheduler create --config cluster.yaml --workers 3 --parallelism 5 --yes --ack-single-writer
 
 # 或者链式分阶段（每个命令独立、前置失败即停止；部分目录移动失败需检查 guest 并修复或审阅后销毁再创建；保持同一配置、worker 数与 state-dir）
 C=cluster.yaml
@@ -280,10 +283,10 @@ azure-elastic-scheduler verify --config "$C" --workers 3
 # ARM 实例状态仍可独立查询；verify 通过 Master JSON 验证实际注册的 Worker IP 集合
 azure-elastic-scheduler status --config "$C"
 # 所有 Spark 任务结束且结果已外部持久化后，手动销毁。
-azure-elastic-scheduler destroy --config "$C" --execute --yes --ack-single-writer --ack-no-drain
+azure-elastic-scheduler destroy --config "$C" --parallelism 5 --execute --yes --ack-single-writer --ack-no-drain
 ```
 
-`destroy --execute` 单次调用保存并展示新清单，要求输入集群名，确认后重新校验身份、磁盘、网卡，按 Worker → Master 销毁。旧的 `--plan-out` / `--apply-plan` 流程仍然有效。CLI 不会自发销毁失败的创建。分阶段/全流程均不自动回收、重启、覆盖已有不同指纹的运行时或配置；如果 guest 阶段失败，看 `/var/log/spark-init.log` 及 Spark 日志，在相同状态目录继续指定阶段。ARM 不确定失败仍保留原恢复 journal 并阻止后续写操作。JDK/Spark 解包固定到 `/opt/java` 和 `/opt/spark`；root 安装并管理启动，默认使用无登录权限的 spark 服务账户运行 JVM/Executor（`spark.run_as_root: true` 可显式使用 root，仅适用于完全受信单租户；提交的 Spark 代码会继承 Worker 身份，root Worker 意味着任意提交代码以 root 执行）。共享服务账户不是多租户安全隔离，需限制受信提交者，禁用未使用的 REST 提交接口。环境写入 `/etc/profile.d/spark.sh`。实际 Spark 可用性只在所有指定 Worker ALIVE 后报告；不代表 Hadoop/Job 作业或网络 ACL 已验收。Ephemeral OS Disk 不持久化任务结果。`verify` 是实际联机检查，不执行作业。`status` 不连接 guest。包文件必须来自自己可信的构建，SHA256 不证明来源真实性。下载脚本的签名/发布渠道可另外核实。
+`destroy --execute` 单次调用保存并展示新清单，要求输入集群名，确认后重新校验身份、磁盘、网卡，按 Worker 批次 → Master 销毁。旧的 `--plan-out` / `--apply-plan` 流程仍然有效。CLI 不会自发销毁失败的创建。分阶段/全流程均不自动回收、重启、覆盖已有不同指纹的运行时或配置；如果 guest 阶段失败，看 `/var/log/spark-init.log` 及 Spark 日志，在相同状态目录继续指定阶段。ARM 不确定失败仍保留原恢复 journal 并阻止后续写操作。JDK/Spark 解包固定到 `/opt/java` 和 `/opt/spark`；root 安装并管理启动，默认使用无登录权限的 spark 服务账户运行 JVM/Executor（`spark.run_as_root: true` 可显式使用 root，仅适用于完全受信单租户；提交的 Spark 代码会继承 Worker 身份，root Worker 意味着任意提交代码以 root 执行）。共享服务账户不是多租户安全隔离，需限制受信提交者，禁用未使用的 REST 提交接口。环境写入 `/etc/profile.d/spark.sh`。实际 Spark 可用性只在所有指定 Worker ALIVE 后报告；不代表 Hadoop/Job 作业或网络 ACL 已验收。Ephemeral OS Disk 不持久化任务结果。`verify` 是实际联机检查，不执行作业。`status` 不连接 guest。包文件必须来自自己可信的构建，SHA256 不证明来源真实性。下载脚本的签名/发布渠道可另外核实。
 
 ### 运行时配置、缓存、封装与上传
 

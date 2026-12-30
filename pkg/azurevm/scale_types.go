@@ -134,6 +134,8 @@ type ScaleApplyOptions struct {
 	ConfirmDelete           string
 	AcknowledgeNoDrain      bool
 	AcknowledgeSingleWriter bool
+	// Parallelism bounds independent VM operations. Zero preserves serial behavior.
+	Parallelism int
 	// Record must durably persist the manifest and supplied state before returning.
 	// A failure stops the workflow. Callers must retain failed/pending records and
 	// block new mutations until a human establishes the exact Azure outcome.

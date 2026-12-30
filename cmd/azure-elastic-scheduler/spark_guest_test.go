@@ -59,7 +59,7 @@ func TestSparkStages(t *testing.T) {
 	nodes := []sparkNode{{Name: "master", IP: "10.20.1.10"}, {Name: "worker", IP: "10.20.1.11"}}
 	in := &config.SparkInputs{JavaSHA: "java", SparkSHA: "spark", JavaURL: "https://blob.invalid/java", SparkURL: "https://blob.invalid/spark"}
 	l := slog.New(slog.NewTextHandler(io.Discard, nil))
-	run := func(s string) error { return setupSpark(context.Background(), f, nodes, in, "config", s, l) }
+	run := func(s string) error { return setupSpark(context.Background(), f, nodes, in, "config", s, l, 1) }
 	if err := run("configure"); err == nil || len(f.events) != 0 {
 		t.Fatal("configure skipped install")
 	}
@@ -118,7 +118,7 @@ func TestSparkStopsBeforeStartOnConfigFailure(t *testing.T) {
 	nodes := []sparkNode{{Name: "master", IP: "10.20.1.10"}, {Name: "worker", IP: "10.20.1.11"}}
 	in := &config.SparkInputs{JavaSHA: "java", SparkSHA: "spark", JavaURL: "https://blob.invalid/java", SparkURL: "https://blob.invalid/spark"}
 	l := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if err := setupSpark(context.Background(), f, nodes, in, "config", "create", l); err == nil || len(f.started) != 0 {
+	if err := setupSpark(context.Background(), f, nodes, in, "config", "create", l, 1); err == nil || len(f.started) != 0 {
 		t.Fatal("guest setup continued after config failure", err)
 	}
 }

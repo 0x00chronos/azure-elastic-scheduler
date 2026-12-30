@@ -134,7 +134,7 @@ type clusterDestroyResult struct {
 	Complete bool                 `json:"complete"`
 }
 
-func destroyCluster(ctx context.Context, c config.Cluster, svc clusterProvider, state operationState, p clusterDestroyPlan) (clusterDestroyResult, error) {
+func destroyCluster(ctx context.Context, c config.Cluster, svc clusterProvider, state operationState, p clusterDestroyPlan, parallelism int) (clusterDestroyResult, error) {
 	r := clusterDestroyResult{Cluster: c.Name, Digest: p.Digest}
 	if err := p.validateScope(c); err != nil {
 		return r, err
@@ -148,12 +148,12 @@ func destroyCluster(ctx context.Context, c config.Cluster, svc clusterProvider, 
 	}
 	// Preserve the exact two-role plan. Both roles are checked before the first
 	// DELETE, and each role's provider rechecks its own immutable IDs again.
-	w, err := applyClusterRole(ctx, svc, state, c.RoleConfig(false, 0), config.Material{}, p.Workers)
+	w, err := applyClusterRole(ctx, svc, state, c.RoleConfig(false, 0), config.Material{}, p.Workers, parallelism)
 	r.Workers = &w
 	if err != nil {
 		return r, err
 	}
-	m, err := applyClusterRole(ctx, svc, state, c.RoleConfig(true, 0), config.Material{}, p.Master)
+	m, err := applyClusterRole(ctx, svc, state, c.RoleConfig(true, 0), config.Material{}, p.Master, 1)
 	r.Master = &m
 	if err != nil {
 		return r, err

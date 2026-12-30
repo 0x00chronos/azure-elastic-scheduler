@@ -76,6 +76,7 @@ type fakeCluster struct {
 	workerMaterial string
 	failRole       string
 	factoryCalls   int
+	parallelism    []int
 	readOnly       bool
 }
 
@@ -108,6 +109,7 @@ func (f *fakeCluster) PlanScale(_ context.Context, c config.Config, m config.Mat
 	return p, nil
 }
 func (f *fakeCluster) ExecuteScale(ctx context.Context, c config.Config, m config.Material, p azurevm.ScalePlan, o azurevm.ScaleApplyOptions) (azurevm.ScaleResult, error) {
+	f.parallelism = append(f.parallelism, o.Parallelism)
 	if f.readOnly {
 		return azurevm.ScaleResult{}, errors.New("read-only execution attempted")
 	}
@@ -202,7 +204,7 @@ func TestClusterDryRunCreateAndManualDestroy(t *testing.T) {
 	if _, err = invoke("create", "--yes", "--ack-single-writer", "--workers", "1"); err == nil || len(p.events) != 2 {
 		t.Fatal("create silently shrank")
 	}
-	out, err = invoke("status")
+	out, err = invoke("status", "-o", "json")
 	if err != nil || !strings.Contains(out, "\"total\": 3") || !strings.Contains(out, "spark://10.20.1.10:7077") {
 		t.Fatal("bad status", out, err)
 	}
@@ -338,5 +340,31 @@ func TestStandardClusterTemplate(t *testing.T) {
 	if err != nil || provider.factoryCalls != 0 || !strings.Contains(out, `"total_vms": 3`) ||
 		!strings.Contains(out, `"spark_runtime_setup": true`) {
 		t.Fatalf("template offline plan failed: %v %s", err, out)
+	}
+}
+
+func TestWorkerParallelismCLI(t *testing.T) {
+	f := newFakeCluster()
+	file := clusterFile(t)
+	state := filepath.Join(t.TempDir(), "state")
+	for _, arg := range []string{"0", "21"} {
+		if _, err := callCluster(t, f, "create", "--config", file, "--parallelism", arg, "--yes", "--ack-single-writer"); err == nil || f.factoryCalls != 0 {
+			t.Fatal("invalid parallelism accepted", arg, err)
+		}
+	}
+	if _, err := callCluster(t, f, "create", "--config", file, "--state-dir", state, "--parallelism", "7", "--yes", "--ack-single-writer"); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(f.parallelism) != "[1 7]" {
+		t.Fatal(f.parallelism)
+	}
+	var out, logs bytes.Buffer
+	deps := f.deps()
+	deps.confirmInput = strings.NewReader("spark-test\n")
+	if err := runClusterWithDeps(context.Background(), []string{"destroy", "--config", file, "--state-dir", state, "--parallelism", "4", "--execute", "--yes", "--ack-single-writer", "--ack-no-drain"}, &out, &logs, deps); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(f.parallelism) != "[1 7 4 1]" {
+		t.Fatal(f.parallelism)
 	}
 }

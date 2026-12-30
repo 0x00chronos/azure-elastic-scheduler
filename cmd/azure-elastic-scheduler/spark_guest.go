@@ -16,8 +16,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/0x00chronos/azure-elastic-scheduler/internal/batch"
 	"github.com/0x00chronos/azure-elastic-scheduler/internal/sparkbootstrap"
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/config"
 )
@@ -32,13 +34,29 @@ type guestRunner interface {
 	Run(context.Context, sparkNode, string, string) ([]byte, error)
 	Copy(context.Context, sparkNode, []string, string) error
 }
-type sshGuest struct{ key, hosts, policy string }
-
-func (s sshGuest) opts(n sparkNode) []string {
-	return []string{"-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "IdentitiesOnly=yes", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=" + s.hosts, "-o", "HostKeyAlias=" + n.Alias, "-o", "StrictHostKeyChecking=" + s.policy, "-i", s.key}
+type sshGuest struct {
+	key, hosts, policy string
+	// First-use host key writes share one known_hosts file. Serialize the
+	// first successful probe per alias, then all connections use strict mode.
+	mu      sync.Mutex
+	trusted map[string]bool
 }
-func (s sshGuest) Run(ctx context.Context, n sparkNode, command, input string) ([]byte, error) {
-	args := append(s.opts(n), n.User+"@"+n.IP, command)
+
+func (s *sshGuest) opts(n sparkNode, policy string) []string {
+	return []string{"-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "IdentitiesOnly=yes", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=" + s.hosts, "-o", "HostKeyAlias=" + n.Alias, "-o", "StrictHostKeyChecking=" + policy, "-i", s.key}
+}
+func (s *sshGuest) Run(ctx context.Context, n sparkNode, command, input string) ([]byte, error) {
+	policy := s.policy
+	if policy == "accept-new" {
+		s.mu.Lock()
+		if s.trusted[n.Alias] {
+			s.mu.Unlock()
+			policy = "yes"
+		} else {
+			defer s.mu.Unlock()
+		}
+	}
+	args := append(s.opts(n, policy), n.User+"@"+n.IP, command)
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stderr = io.Discard
@@ -49,6 +67,9 @@ func (s sshGuest) Run(ctx context.Context, n sparkNode, command, input string) (
 	}
 	if out.exceeded {
 		return nil, errors.New("SSH response exceeds output limit on " + n.Name)
+	}
+	if policy == "accept-new" {
+		s.trusted[n.Alias] = true
 	}
 	return out.b.Bytes(), nil
 }
@@ -67,8 +88,8 @@ func (o *limitedOutput) Write(p []byte) (int, error) {
 	_, _ = o.b.Write(p)
 	return n, nil
 }
-func (s sshGuest) Copy(ctx context.Context, n sparkNode, files []string, dest string) error {
-	args := append(s.opts(n), files...)
+func (s *sshGuest) Copy(ctx context.Context, n sparkNode, files []string, dest string) error {
+	args := append(s.opts(n, "yes"), files...)
 	args = append(args, n.User+"@"+n.IP+":"+dest+"/")
 	cmd := exec.CommandContext(ctx, "scp", args...)
 	cmd.Stdout = io.Discard
@@ -158,7 +179,7 @@ func waitGuest(ctx context.Context, fn func() error) error {
 		}
 	}
 }
-func provisionSpark(ctx context.Context, c config.Cluster, svc clusterProvider, state operationState, in *config.SparkInputs, confHash, phase string, logger *slog.Logger) ([]sparkNode, error) {
+func provisionSpark(ctx context.Context, c config.Cluster, svc clusterProvider, state operationState, in *config.SparkInputs, confHash, phase string, logger *slog.Logger, parallelism int) ([]sparkNode, error) {
 	nodes, err := sparkNodes(ctx, c, svc)
 	if err != nil {
 		return nil, err
@@ -176,10 +197,10 @@ func provisionSpark(ctx context.Context, c config.Cluster, svc clusterProvider, 
 	if in.TrustOnFirstUse && (phase == "create" || phase == "install") {
 		policy = "accept-new"
 	}
-	runner := sshGuest{in.KeyFile, hosts, policy}
-	return nodes, setupSpark(ctx, runner, nodes, in, confHash, phase, logger)
+	runner := &sshGuest{key: in.KeyFile, hosts: hosts, policy: policy, trusted: make(map[string]bool)}
+	return nodes, setupSpark(ctx, runner, nodes, in, confHash, phase, logger, parallelism)
 }
-func setupSpark(ctx context.Context, r guestRunner, nodes []sparkNode, in *config.SparkInputs, confHash, phase string, logger *slog.Logger) error {
+func setupSpark(ctx context.Context, r guestRunner, nodes []sparkNode, in *config.SparkInputs, confHash, phase string, logger *slog.Logger, parallelism int) error {
 	if len(nodes) < 2 {
 		return errors.New("Spark requires Master and at least one Worker")
 	}
@@ -188,12 +209,26 @@ func setupSpark(ctx context.Context, r guestRunner, nodes []sparkNode, in *confi
 		runAs = "root"
 	}
 	runtimeHash := in.JavaSHA + " " + in.SparkSHA + " " + runAs
+	runNodes := func(fn func(sparkNode) error) error {
+		if err := fn(nodes[0]); err != nil {
+			return err
+		}
+		return batch.Run(ctx, len(nodes)-1, parallelism, func(i int) error {
+			n := nodes[i+1]
+			err := fn(n)
+			if err != nil {
+				logger.WarnContext(ctx, "Spark Worker stage stopped", "vm", n.Name, "phase", phase, "error", diagnosticError(err, "spark_guest"))
+			}
+			return err
+		})
+	}
+
 	readMarker := func(n sparkNode, name string) (string, error) {
 		data, err := r.Run(ctx, n, "sudo -n sh -c 'if test -f /var/lib/spark-bootstrap/"+name+"; then cat /var/lib/spark-bootstrap/"+name+"; fi'", "")
 		return strings.TrimSpace(string(data)), err
 	}
 	if phase == "create" || phase == "install" {
-		for _, n := range nodes {
+		if err := runNodes(func(n sparkNode) error {
 			logger.InfoContext(ctx, "waiting for guest initialization", "vm", n.Name)
 			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			err := waitGuest(probeCtx, func() error {
@@ -214,7 +249,7 @@ func setupSpark(ctx context.Context, r guestRunner, nodes []sparkNode, in *confi
 				return err
 			}
 			if previous == runtimeHash {
-				continue
+				return nil
 			}
 			if previous != "" {
 				return errors.New("existing Spark runtime differs on " + n.Name + "; refusing overwrite")
@@ -224,25 +259,31 @@ func setupSpark(ctx context.Context, r guestRunner, nodes []sparkNode, in *confi
 			if _, err = r.Run(ctx, n, "sudo -n /bin/bash -s", script); err != nil {
 				return fmt.Errorf("Spark installation failed on %s; inspect /var/log/spark-init.log", n.Name)
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		if phase == "install" {
 			return nil
 		}
 	}
-	for _, n := range nodes {
+	if err := runNodes(func(n sparkNode) error {
 		previous, err := readMarker(n, "runtime")
 		if err != nil || previous != runtimeHash {
 			return errors.New("runtime not installed or differs on " + n.Name + "; run install")
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if phase == "create" || phase == "configure" {
-		for _, n := range nodes {
+		if err := runNodes(func(n sparkNode) error {
 			previous, err := readMarker(n, "config")
 			if err != nil {
 				return err
 			}
 			if previous == confHash {
-				continue
+				return nil
 			}
 			if previous != "" {
 				return errors.New("existing Spark configuration differs on " + n.Name + "; refusing overwrite")
@@ -275,16 +316,22 @@ func setupSpark(ctx context.Context, r guestRunner, nodes []sparkNode, in *confi
 			if _, err = r.Run(ctx, n, "rm -r -- "+quote(stagePath), ""); err != nil {
 				return err
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		if phase == "configure" {
 			return nil
 		}
 	}
-	for _, n := range nodes {
+	if err := runNodes(func(n sparkNode) error {
 		previous, err := readMarker(n, "config")
 		if err != nil || previous != confHash {
 			return errors.New("configuration missing or differs on " + n.Name + "; run configure")
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	master := nodes[0]
 	workerIPs := map[string]bool{}
@@ -297,16 +344,16 @@ func setupSpark(ctx context.Context, r guestRunner, nodes []sparkNode, in *confi
 	if phase == "verify" {
 		return errors.New("Spark readiness failed: not all expected Workers registered ALIVE")
 	}
-	for i, n := range nodes {
+	if err := runNodes(func(n sparkNode) error {
 		role, class, args := "worker", "org.apache.spark.deploy.worker.Worker", quote("spark://"+master.IP+":7077")+" --host "+quote(n.IP)
-		if i == 0 {
+		if n.Name == master.Name {
 			role, class, args = "master", "org.apache.spark.deploy.master.Master", "--host "+quote(master.IP)+" --port 7077 --webui-port 8080"
 		}
 		script := "set -euo pipefail\nsource /etc/profile.d/spark.sh\nexport SPARK_PID_DIR=/run/aes-spark SPARK_IDENT_STRING=aes-spark\ninstall -d -m 0755 -o " + quote(runAs) + " -g " + quote(runAs) + " \"$SPARK_PID_DIR\"\npidfile=\"$SPARK_PID_DIR/spark-aes-spark-" + class + "-1.pid\"\nif [[ -f $pidfile ]]; then p=$(cat \"$pidfile\"); if [[ $p =~ ^[0-9]+$ ]] && kill -0 \"$p\" 2>/dev/null; then tr '\\0' '\\n' </proc/$p/cmdline | grep -Fx " + quote(class) + " >/dev/null; exit; fi; fi\nrunuser -u " + quote(runAs) + " -- /opt/spark/sbin/start-" + role + ".sh " + args + "\n"
 		if _, err := r.Run(ctx, n, "sudo -n /bin/bash -s", script); err != nil {
 			return fmt.Errorf("Spark %s start failed on %s; existing processes not stopped", role, n.Name)
 		}
-		if i == 0 {
+		if n.Name == master.Name {
 			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			err := waitGuest(probeCtx, func() error { return checkSpark(probeCtx, r, master, nil) })
 			cancel()
@@ -314,6 +361,9 @@ func setupSpark(ctx context.Context, r guestRunner, nodes []sparkNode, in *confi
 				return errors.New("Spark Master did not become ready")
 			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	poll, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()

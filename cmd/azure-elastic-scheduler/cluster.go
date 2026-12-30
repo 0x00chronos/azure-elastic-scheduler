@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/0x00chronos/azure-elastic-scheduler/internal/batch"
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/azurevm"
 	"github.com/0x00chronos/azure-elastic-scheduler/pkg/config"
 )
@@ -21,6 +22,8 @@ import (
 const clusterUsage = `Azure Elastic Scheduler — manual Spark cluster infrastructure
 Usage: azure-elastic-scheduler <validate|plan|create|provision|install|configure|start|verify|status|destroy> --config FILE [options]
   --workers N       Desired worker count for validate/plan/create and stages (1–100; --count alias)
+  --parallelism N   Concurrent Workers per batch (default 5; 1–20)
+  -o, --output      status only: table (default), json, csv, tsv
   --dry-run         create: offline; destroy: online read-only, no writes
   --yes             Required for actual create or destroy apply
   --ack-single-writer   Required for mutations; exclude competing writers
@@ -79,6 +82,9 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 	file := fs.String("config", "", "cluster YAML")
 	workers := fs.Int("workers", 0, "number of Workers")
 	fs.IntVar(workers, "count", 0, "alias for --workers")
+	parallelism := fs.Int("parallelism", batch.Default, "concurrent Worker operations")
+	output := fs.String("output", "table", "status output format")
+	fs.StringVar(output, "o", "table", "alias for --output")
 	dry := fs.Bool("dry-run", false, "read-only preview")
 	yes := fs.Bool("yes", false, "confirm mutation")
 	single := fs.Bool("ack-single-writer", false, "exclusive external writer")
@@ -112,6 +118,21 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 	guestStage := command == "install" || command == "configure" || command == "start" || command == "verify"
 	creation := command == "create" || command == "plan" || command == "validate" || command == "provision" || guestStage
 	mutateCreate := command == "create" || command == "provision" || (guestStage && command != "verify")
+	if provided["parallelism"] && ((!mutateCreate && command != "destroy") || *parallelism < 1 || *parallelism > batch.Max) {
+		return errors.New("--parallelism is only valid for mutating cluster stages or destroy and must be 1-20")
+	}
+	if provided["output"] && provided["o"] {
+		return errors.New("choose either --output or -o")
+	}
+	if (provided["output"] || provided["o"]) && command != "status" {
+		return errors.New("--output is only valid for status")
+	}
+	switch *output {
+	case "table", "json", "csv", "tsv":
+	default:
+		return errors.New("status output must be table, json, csv or tsv")
+	}
+
 	if provided["workers"] && provided["count"] {
 		return errors.New("choose either --workers or --count")
 	}
@@ -231,7 +252,7 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 		defer release()
 		if guestStage {
 			stage = "spark_" + command
-			nodes, err := provisionSpark(ctx, c, svc, state, sparkInputs, confHash, command, logger)
+			nodes, err := provisionSpark(ctx, c, svc, state, sparkInputs, confHash, command, logger, *parallelism)
 			out := map[string]any{"cluster": c.Name, "stage": command, "complete": err == nil, "nodes": nodes}
 			if len(nodes) > 0 {
 				out["master_url"] = "spark://" + nodes[0].IP + ":7077"
@@ -245,13 +266,13 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 			return err
 		}
 		stage = "create"
-		result, err := createCluster(ctx, c, svc, state, mm, wm, logger)
+		result, err := createCluster(ctx, c, svc, state, mm, wm, logger, *parallelism)
 		if err == nil && sparkInputs != nil {
 			stage = "spark_setup"
 			result.ARMComplete = true
 			result.Complete = false
 			result.SparkReadiness = "not_ready"
-			result.Nodes, err = provisionSpark(ctx, c, svc, state, sparkInputs, confHash, "create", logger)
+			result.Nodes, err = provisionSpark(ctx, c, svc, state, sparkInputs, confHash, "create", logger, *parallelism)
 			if err == nil {
 				result.Complete = true
 				result.SparkReadiness = "ready"
@@ -285,7 +306,7 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 	if command == "status" {
 		stage = "status"
 		res, e := clusterStatus(ctx, c, svc)
-		if err = writeJSON(stdout, res); err != nil {
+		if err = writeClusterStatus(stdout, res, *output); err != nil {
 			return errors.Join(e, err)
 		}
 		return e
@@ -325,7 +346,7 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 			return errors.New("destruction canceled; no resources deleted")
 		}
 		stage = "destroy"
-		result, err := destroyCluster(ctx, c, svc, state, plan)
+		result, err := destroyCluster(ctx, c, svc, state, plan, *parallelism)
 		if e := writeJSON(stdout, result); e != nil {
 			return errors.Join(err, e)
 		}
@@ -365,7 +386,7 @@ func runClusterWithDeps(ctx context.Context, args []string, stdout, stderr io.Wr
 	}
 	defer release()
 	stage = "destroy"
-	result, err := destroyCluster(ctx, c, svc, state, reviewed)
+	result, err := destroyCluster(ctx, c, svc, state, reviewed, *parallelism)
 	if outputErr := writeJSON(stdout, result); outputErr != nil {
 		return errors.Join(err, outputErr)
 	}
@@ -384,13 +405,13 @@ type clusterCreateResult struct {
 	Nodes          []sparkNode          `json:"nodes,omitempty"`
 }
 
-func applyClusterRole(ctx context.Context, svc clusterProvider, state operationState, c config.Config, m config.Material, p azurevm.ScalePlan) (azurevm.ScaleResult, error) {
+func applyClusterRole(ctx context.Context, svc clusterProvider, state operationState, c config.Config, m config.Material, p azurevm.ScalePlan, parallelism int) (azurevm.ScaleResult, error) {
 	// Even when the role has no changes, revalidate via the provider; record and
 	// archive the operation with the same journal semantics as legacy scale.
 	if err := state.begin(p); err != nil {
 		return azurevm.ScaleResult{}, err
 	}
-	result, err := svc.ExecuteScale(ctx, c, m, p, azurevm.ScaleApplyOptions{Yes: true, ConfirmDelete: p.Digest, AcknowledgeNoDrain: true, AcknowledgeSingleWriter: true, Record: func(result azurevm.ScaleResult) error { return state.record(p, result) }})
+	result, err := svc.ExecuteScale(ctx, c, m, p, azurevm.ScaleApplyOptions{Yes: true, ConfirmDelete: p.Digest, AcknowledgeNoDrain: true, AcknowledgeSingleWriter: true, Parallelism: parallelism, Record: func(result azurevm.ScaleResult) error { return state.record(p, result) }})
 	if e := state.finish(result); e != nil {
 		return result, errors.Join(err, e)
 	}
@@ -408,7 +429,7 @@ func growOnly(p azurevm.ScalePlan) error {
 func sameInventory(a, b azurevm.ScalePlan) bool {
 	return a.Pool == b.Pool && a.DesiredCount == b.DesiredCount && a.ObservedCount == b.ObservedCount && reflect.DeepEqual(a.Keep, b.Keep) && reflect.DeepEqual(a.Create, b.Create) && reflect.DeepEqual(a.Delete, b.Delete)
 }
-func createCluster(ctx context.Context, c config.Cluster, svc clusterProvider, state operationState, mm, wm config.Material, logger *slog.Logger) (clusterCreateResult, error) {
+func createCluster(ctx context.Context, c config.Cluster, svc clusterProvider, state operationState, mm, wm config.Material, logger *slog.Logger, parallelism int) (clusterCreateResult, error) {
 	result := clusterCreateResult{Cluster: c.Name, SparkReadiness: "not_verified"}
 	master, worker := c.RoleConfig(true, 1), c.RoleConfig(false, c.Workers.Count)
 	mp, err := svc.PlanScale(ctx, master, mm)
@@ -455,7 +476,7 @@ func createCluster(ctx context.Context, c config.Cluster, svc clusterProvider, s
 	if len(mp.Keep) == 0 && len(mp.Create) != 1 {
 		return result, errors.New("Master role must contain exactly one slot")
 	}
-	mr, err := applyClusterRole(ctx, svc, state, master, mm, mp)
+	mr, err := applyClusterRole(ctx, svc, state, master, mm, mp, 1)
 	result.Master = &mr
 	if err != nil {
 		return result, err
@@ -484,7 +505,7 @@ func createCluster(ctx context.Context, c config.Cluster, svc clusterProvider, s
 	if !sameInventory(wp, fresh) {
 		return result, errors.New("Worker inventory changed during Master creation; stopped before Worker mutation")
 	}
-	wr, err := applyClusterRole(ctx, svc, state, wc, material, fresh)
+	wr, err := applyClusterRole(ctx, svc, state, wc, material, fresh, parallelism)
 	result.Workers = &wr
 	if err != nil {
 		return result, err
